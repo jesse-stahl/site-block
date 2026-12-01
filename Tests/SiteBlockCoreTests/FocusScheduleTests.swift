@@ -48,14 +48,21 @@ final class FocusScheduleTests: XCTestCase {
         XCTAssertEqual(s.active(uptime: 700, bootSessionID: "b1").count, 1)
     }
 
-    func testMovingTheClockForwardBeforeTheStartStartsItEarlyForItsFullLength() {
+    func testMovingTheClockForwardBeforeTheStartDoesNotStartItEarly() {
         var s = FocusSchedule()
         s.add(spec(start: 600), now: t0, uptime: 100, bootSessionID: "b1")
+        // The wall clock jumps far past the start; the monotonic clock hasn't reached it.
         s.advance(now: t0.addingTimeInterval(99_999), uptime: 110, bootSessionID: "b1")
-        XCTAssertEqual(s.active(uptime: 110, bootSessionID: "b1").count, 1)
-        s.advance(now: t0.addingTimeInterval(99_999), uptime: 3709, bootSessionID: "b1")
+        XCTAssertTrue(s.active(uptime: 110, bootSessionID: "b1").isEmpty, "a wall-clock jump started the window early")
+        XCTAssertNil(s.windows[0].progress)
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 699, bootSessionID: "b1")
+        XCTAssertNil(s.windows[0].progress)
+        // At the real planned start (600 s after acceptance, on the monotonic clock) it starts for its full length.
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 700, bootSessionID: "b1")
+        XCTAssertEqual(s.active(uptime: 700, bootSessionID: "b1").map(\.id), ["f1"])
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 4299, bootSessionID: "b1")
         XCTAssertEqual(s.windows.count, 1)
-        s.advance(now: t0.addingTimeInterval(99_999), uptime: 3710, bootSessionID: "b1")
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 4300, bootSessionID: "b1")
         XCTAssertTrue(s.windows.isEmpty)
     }
 

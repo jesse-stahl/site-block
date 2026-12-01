@@ -493,6 +493,12 @@ public final class AppModel: ObservableObject {
     /// drops windows that are over, and re-enforces when the active set changed. Called by the app's 5-second loop.
     public func refreshFocus(force: Bool = false) async {
         if focus.advance(now: clock(), uptime: uptime(), bootSessionID: bootSessionID) { persistFocus() }
+        // A pending "End early" for a window that has ended by itself has nothing left to end: drop it, so it
+        // doesn't hold the gate and block other weaken actions.
+        if case .endFocus(let id) = pending, !focus.windows.contains(where: { $0.id == id }) {
+            friction.reset()
+            pending = nil
+        }
         let ids = Set(activeFocusWindows.map(\.id))
         guard force || ids != activeFocusIDs else { return }
         activeFocusIDs = ids

@@ -18,7 +18,8 @@ public struct FocusWindow: Codable, Equatable, Sendable, Identifiable {
     /// Protected seconds the window blocks for once started: `endsAt` minus the later of `startsAt` and acceptance.
     public let length: TimeInterval
     /// Wall clock, boot and monotonic reading when this Mac accepted it. Within that boot it starts on the
-    /// monotonic clock too, so setting the clock back can't hold off its start.
+    /// monotonic clock only, so setting the clock back can't hold off its start and setting it forward can't
+    /// bring it on early.
     public let acceptedAt: Date
     public let acceptedBoot: String
     public let acceptedMark: TimeInterval
@@ -122,9 +123,10 @@ public struct FocusSchedule: Codable, Equatable, Sendable {
     /// Starts windows that are due, checkpoints the ones running, and drops the ones that are over. Call it on
     /// every enforcement tick and save the schedule when it returns true.
     ///
-    /// A window that hasn't started starts when the wall clock reaches `startsAt` or, in the boot that accepted
-    /// it, when the monotonic clock does. One that never started in its own boot and whose planned end passed
-    /// (the Mac was off) is dropped; if it is due in a later boot it runs only to its planned end.
+    /// A window that hasn't started starts, in the boot that accepted it, when the monotonic clock reaches
+    /// `startsAt` (the wall clock is ignored, so setting it forward or back can't move the start). In a later boot
+    /// it starts when the wall clock reaches `startsAt`; one whose planned end passed (the Mac was off) is
+    /// dropped, and one that is due runs only to its planned end.
     @discardableResult
     public mutating func advance(now: Date, uptime: TimeInterval, bootSessionID: String) -> Bool {
         var changed = false
@@ -134,8 +136,8 @@ public struct FocusSchedule: Codable, Equatable, Sendable {
                 let sameBoot = !bootSessionID.isEmpty && window.acceptedBoot == bootSessionID && uptime >= window.acceptedMark
                 let duration: TimeInterval
                 if sameBoot {
-                    let due = now >= window.startsAt
-                        || uptime - window.acceptedMark >= window.startsAt.timeIntervalSince(window.acceptedAt)
+                    // Monotonic only: moving the wall clock forward can't start (and burn) the window early.
+                    let due = uptime - window.acceptedMark >= window.startsAt.timeIntervalSince(window.acceptedAt)
                     guard due else { kept.append(window); continue }
                     duration = window.length
                 } else {

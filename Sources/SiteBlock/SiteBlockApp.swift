@@ -41,7 +41,8 @@ struct SiteBlockApp: App {
             try? helper.registerHelperIfNeeded()
             LaunchAtLogin.setEnabled(true)
             await model.reconcileOnLaunch()
-            await sync.syncNow(forceUsage: true)
+            // Sync runs in its own task so a slow network never holds up enforcement; `busy` stops overlaps.
+            Task { @MainActor in await sync.syncNow(forceUsage: true) }
 
             // Every 5 s: block tallies, enforcement re-verification (self-heal drift), focus windows
             // starting or ending on time, and a usage sample. Every minute the meter is saved; every
@@ -54,7 +55,7 @@ struct SiteBlockApp: App {
                 sampler.sample(seconds: 5)
                 ticks += 1
                 if ticks % 12 == 0 { try? meter.save() }
-                if ticks % 60 == 0 { await sync.syncNow() }
+                if ticks % 60 == 0 { Task { @MainActor in await sync.syncNow() } }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }

@@ -210,6 +210,52 @@ final class AppModelFocusTests: XCTestCase {
         XCTAssertTrue(hosts.live.contains("x.com"))
     }
 
+    /// Regression: a brief wall-clock jump forward used to start the window early and burn it before its real time.
+    func testABriefClockJumpForwardDoesNotShiftAWindowOutOfItsPlannedTime() async {
+        let (model, hosts, _, _, clock, _) = make()
+        let realStart = clock.now
+        // Approved window: 9 to 11 hours from now (e.g. 9am-11am tomorrow).
+        _ = await model.addFocusWindow(spec(start: 9 * 3600, length: 2 * 3600))
+        // The wall clock is set forward 9 hours (uptime untouched), then back to the real time.
+        clock.now = clock.now.addingTimeInterval(9 * 3600)
+        await model.refreshFocus()
+        XCTAssertTrue(model.activeFocusWindows.isEmpty, "a wall-clock jump started the window early")
+        XCTAssertEqual(hosts.live, [])
+        clock.now = realStart
+        await model.refreshFocus()
+        // Two real hours pass overnight: the window is still waiting.
+        clock.advance(2 * 3600)
+        await model.refreshFocus()
+        XCTAssertEqual(model.focus.windows.count, 1)
+        XCTAssertTrue(model.activeFocusWindows.isEmpty)
+        XCTAssertEqual(hosts.live, [])
+        // The real planned start arrives: it blocks.
+        clock.advance(7 * 3600 + 60)
+        await model.refreshFocus()
+        XCTAssertEqual(model.activeFocusWindows.map(\.id), ["f1"])
+        XCTAssertTrue(model.isEnforcing)
+        XCTAssertTrue(hosts.live.contains("x.com"))
+    }
+
+    /// A pending "End early" is dropped when its window ends by itself, so it can't block other weaken actions.
+    func testAPendingEndFocusClearsWhenItsWindowEndsByItself() async {
+        let (model, _, _, _, clock, _) = make()
+        await model.addDomain("reddit.com")
+        await model.turnBlockingOn()
+        _ = await model.addFocusWindow(spec(length: 120))
+        XCTAssertEqual(model.activeFocusWindows.count, 1)
+        model.requestEndFocus("f1")
+        XCTAssertEqual(model.pending, .endFocus("f1"))
+        clock.advance(121)
+        await model.refreshFocus()
+        model.tick()
+        XCTAssertTrue(model.focus.windows.isEmpty, "window ended by itself")
+        XCTAssertNil(model.pending, "a pending end-early outlived its window")
+        XCTAssertNil(model.cooldownRemaining)
+        model.requestTurnOff()
+        XCTAssertEqual(model.pending, .turnOff)
+    }
+
     func testSleepDoesNotExtendAWindow() async {
         let (model, hosts, _, _, clock, _) = make()
         _ = await model.addFocusWindow(spec(length: 2 * 3600))
