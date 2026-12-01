@@ -65,7 +65,8 @@ final class AppModelAppsTests: XCTestCase {
         let stats = FakeStatsProvider(), notifier = FakeNotifier(), clock = TestClock(t0)
         let model = AppModel(store: BlockListStore(url: url), hosts: hosts, auth: auth,
                              apps: apps, statsProvider: stats, notifier: notifier,
-                             notificationInterval: 60, clock: { clock.now })
+                             notificationInterval: 60, clock: { clock.now },
+                             uptime: { clock.now.timeIntervalSinceReferenceDate })
         return (model, hosts, apps, auth, stats, notifier, clock)
     }
 

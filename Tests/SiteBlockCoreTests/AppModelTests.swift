@@ -69,7 +69,7 @@ final class AppModelTests: XCTestCase {
         let auth = FakeAuth()
         let clock = TestClock(t0)
         let model = AppModel(store: BlockListStore(url: url), hosts: hosts, auth: auth,
-                             clock: { clock.now })
+                             clock: { clock.now }, uptime: { clock.now.timeIntervalSinceReferenceDate })
         return (model, hosts, auth, clock)
     }
 
@@ -412,7 +412,7 @@ final class AppModelTests: XCTestCase {
         let model = AppModel(store: BlockListStore(url: url), hosts: FakeHosts(), auth: FakeAuth(),
                              statsProvider: provider, notifier: notifier,
                              notificationInterval: 60,
-                             clock: { clock.now })
+                             clock: { clock.now }, uptime: { clock.now.timeIntervalSinceReferenceDate })
         return (model, provider, notifier, clock)
     }
 
