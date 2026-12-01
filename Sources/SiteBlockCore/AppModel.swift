@@ -202,6 +202,9 @@ public final class AppModel: ObservableObject {
             // paid the gate for.
             let hostsLive = await hostsStillLive()
             let appsLive = await appsStillLive()
+            // The reads suspend; intent may have turned on meanwhile (a remote focus window just
+            // applied). This "off" decision is stale then: re-enforce instead of wiping it.
+            guard !isEnforcing else { await enforceIntent(); return }
             if hostsLive || appsLive { await removeFromSystem(hosts: hostsLive, apps: appsLive) }
             return
         }

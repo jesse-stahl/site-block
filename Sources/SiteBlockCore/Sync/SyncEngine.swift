@@ -136,7 +136,11 @@ public final class SyncEngine {
         var report = SyncReport()
         let now = clock()
         var failure: String?
-        let due = forceUsage || state.lastUsageUploadAt.map { now.timeIntervalSince($0) >= Self.usageInterval } ?? true
+        let due = forceUsage || state.lastUsageUploadAt.map {
+            // A negative gap means the clock was corrected backwards past the last upload: due now.
+            let elapsed = now.timeIntervalSince($0)
+            return elapsed < 0 || elapsed >= Self.usageInterval
+        } ?? true
         if due && isCurrent() {
             do {
                 try await api.commit([heartbeat()])
