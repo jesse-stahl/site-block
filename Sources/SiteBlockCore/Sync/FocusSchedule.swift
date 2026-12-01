@@ -83,11 +83,26 @@ public struct FocusProgress: Codable, Equatable, Sendable {
 public struct FocusSchedule: Codable, Equatable, Sendable {
 
     public static let maxWindows = 50
+    /// How many ended-early ids are remembered (the newest).
+    public static let maxEndedEarly = 500
 
     public private(set) var windows: [FocusWindow]
+    /// Ids of windows Jesse ended early through the gate. nell may send a window again (an ack that failed, lost
+    /// sync state), so these are never accepted again.
+    public private(set) var endedEarly: [String]
 
-    public init(windows: [FocusWindow] = []) {
+    public init(windows: [FocusWindow] = [], endedEarly: [String] = []) {
         self.windows = windows
+        self.endedEarly = endedEarly
+    }
+
+    private enum CodingKeys: String, CodingKey { case windows, endedEarly }
+
+    /// An older `focus.json` has no `endedEarly`.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        windows = try c.decodeIfPresent([FocusWindow].self, forKey: .windows) ?? []
+        endedEarly = try c.decodeIfPresent([String].self, forKey: .endedEarly) ?? []
     }
 
     /// Protected seconds a started window has run: the checkpoint plus monotonic time since the mark, within the
@@ -108,11 +123,11 @@ public struct FocusSchedule: Codable, Equatable, Sendable {
         windows.filter { (Self.remaining($0, uptime: uptime, bootSessionID: bootSessionID) ?? 0) > 0 }
     }
 
-    /// Accepts a window nell sent. False for a duplicate id, no targets, a window that isn't 0-12 hours long,
-    /// one already over, or a full schedule.
+    /// Accepts a window nell sent. False for a duplicate id, a window ended early, no targets, a window that isn't
+    /// 0-12 hours long, one already over, or a full schedule.
     @discardableResult
     public mutating func add(_ spec: FocusWindowSpec, now: Date, uptime: TimeInterval, bootSessionID: String) -> Bool {
-        guard !windows.contains(where: { $0.id == spec.id }), !spec.targets.isEmpty, spec.endsAt > spec.startsAt,
+        guard !windows.contains(where: { $0.id == spec.id }), !endedEarly.contains(spec.id), !spec.targets.isEmpty, spec.endsAt > spec.startsAt,
               spec.endsAt.timeIntervalSince(spec.startsAt) <= CommandParser.maxFocusLength, spec.endsAt > now,
               windows.count < Self.maxWindows else { return false }
         windows.append(FocusWindow(spec: spec, targets: Array(spec.targets.prefix(CommandParser.maxFocusTargets)),
@@ -169,12 +184,16 @@ public struct FocusSchedule: Codable, Equatable, Sendable {
         return changed
     }
 
-    /// Removes a window before its end. Only `AppModel` calls this, after the full weaken gate.
+    /// Removes a window before its end and remembers its id, so it is never accepted again. Only `AppModel` calls
+    /// this, after the full weaken gate.
     @discardableResult
     public mutating func endEarly(_ id: String) -> Bool {
         let before = windows.count
         windows.removeAll { $0.id == id }
-        return windows.count != before
+        guard windows.count != before else { return false }
+        if !endedEarly.contains(id) { endedEarly.append(id) }
+        if endedEarly.count > Self.maxEndedEarly { endedEarly.removeFirst(endedEarly.count - Self.maxEndedEarly) }
+        return true
     }
 
     public static func domains(in windows: [FocusWindow]) -> [String] { unique(windows.flatMap(\.domains)) }

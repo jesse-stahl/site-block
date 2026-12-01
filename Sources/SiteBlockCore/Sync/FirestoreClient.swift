@@ -39,12 +39,27 @@ public struct CommandCursor: Equatable, Sendable {
     }
 }
 
-/// The two Firestore calls nell sync needs. A protocol so `SyncEngine` tests use a fake.
+/// One page of commands and the server's time when it was read.
+public struct CommandPage: Equatable, Sendable {
+    public let documents: [FirestoreDocument]
+    /// Firestore's `readTime`, or the reply's HTTP `Date` header; nil if neither came back. Trusted over the Mac's
+    /// clock, which the user can set.
+    public let serverTime: Date?
+
+    public init(documents: [FirestoreDocument], serverTime: Date?) {
+        self.documents = documents
+        self.serverTime = serverTime
+    }
+}
+
+/// The Firestore calls nell sync needs. A protocol so `SyncEngine` tests use a fake.
 @MainActor
 public protocol FirestoreAPI: AnyObject {
     func commit(_ writes: [FirestoreWrite]) async throws
     /// Commands with `createdAt >= since`, ordered by (`createdAt`, id), starting after `after` when given.
-    func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> [FirestoreDocument]
+    func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> CommandPage
+    /// Which of these command ids this Mac has already acked (`devices/mac/acks/{id}` exists).
+    func ackedIDs(_ ids: [String]) async throws -> Set<String>
 }
 
 /// Firestore over REST with this Mac's ID token. Reads `block_commands`; writes only its own `devices/mac` subtree
@@ -80,7 +95,7 @@ public final class FirestoreClient: FirestoreAPI {
         _ = try await post(":commit", body)
     }
 
-    public func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> [FirestoreDocument] {
+    public func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> CommandPage {
         let filter: [String: Any] = [
             "field": ["fieldPath": "createdAt"], "op": "GREATER_THAN_OR_EQUAL", "value": ["integerValue": String(createdAt)],
         ]
@@ -100,16 +115,54 @@ public final class FirestoreClient: FirestoreAPI {
                                                 ["referenceValue": "\(root)/block_commands/\(after.id)"]], "before": false]
         }
         let query: [String: Any] = ["structuredQuery": structured]
-        let data = try await post(":runQuery", query)
-        guard let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { throw SyncError.badResponse }
-        return rows.compactMap { row in
+        let response = try await post(":runQuery", query)
+        guard let rows = (try? JSONSerialization.jsonObject(with: response.body)) as? [[String: Any]] else { throw SyncError.badResponse }
+        let documents = rows.compactMap { row -> FirestoreDocument? in
             guard let doc = row["document"] as? [String: Any], let name = doc["name"] as? String,
                   let id = name.split(separator: "/").last else { return nil }
             return FirestoreDocument(id: String(id), fields: FirestoreFields.parse(doc["fields"]))
         }
+        let readTime = rows.lazy.compactMap { ($0["readTime"] as? String).flatMap(Self.parseTimestamp) }.first
+        return CommandPage(documents: documents, serverTime: readTime ?? response.header("Date").flatMap(Self.parseHTTPDate))
     }
 
-    private func post(_ suffix: String, _ body: [String: Any]) async throws -> Data {
+    /// An RFC 3339 timestamp as Firestore writes it (`2026-12-01T12:00:05.123456789Z`, up to nanoseconds).
+    static func parseTimestamp(_ text: String) -> Date? {
+        var base = Substring(text)
+        var fraction: TimeInterval = 0
+        if let dot = text.firstIndex(of: ".") {
+            let digits = text[text.index(after: dot)...].prefix { $0.isNumber }
+            fraction = TimeInterval("0." + digits) ?? 0
+            base = text[..<dot] + text[digits.endIndex...]
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: String(base)).map { $0.addingTimeInterval(fraction) }
+    }
+
+    /// An HTTP `Date` header (`Tue, 01 Dec 2026 12:00:05 GMT`).
+    static func parseHTTPDate(_ text: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: text)
+    }
+
+    public func ackedIDs(_ ids: [String]) async throws -> Set<String> {
+        guard !ids.isEmpty else { return [] }
+        let names = ids.map { "\(root)/devices/\(SyncConfig.deviceID)/acks/\($0)" }
+        let response = try await post(":batchGet", ["documents": names])
+        guard let rows = (try? JSONSerialization.jsonObject(with: response.body)) as? [[String: Any]] else { throw SyncError.badResponse }
+        let found = rows.compactMap { row -> String? in
+            guard let doc = row["found"] as? [String: Any], let name = doc["name"] as? String,
+                  let id = name.split(separator: "/").last else { return nil }
+            return String(id)
+        }
+        return Set(found).intersection(ids)
+    }
+
+    private func post(_ suffix: String, _ body: [String: Any]) async throws -> HTTPResponse {
         guard let url = URL(string: "https://firestore.googleapis.com/v1/\(root)\(suffix)") else { throw SyncError.badResponse }
         let bearer = try await token()
         var request = URLRequest(url: url)
@@ -122,6 +175,6 @@ public final class FirestoreClient: FirestoreAPI {
         guard (200..<300).contains(response.status) else {
             throw SyncError.http(response.status, SyncError.message(from: response.body))
         }
-        return response.body
+        return response
     }
 }

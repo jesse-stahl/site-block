@@ -4,10 +4,15 @@ import XCTest
 @MainActor
 private final class RecordingTarget: StrengthenOnlyTarget {
     var calls: [String] = []
+    var serverNow: Date?
     func remoteAddDomain(_ domain: String) async -> Bool { calls.append("domain \(domain)"); return true }
     func remoteAddApp(_ bundleID: String) async -> Bool { calls.append("app \(bundleID)"); return false }
     func remoteTurnBlockingOn() async -> Bool { calls.append("on"); return true }
-    func remoteAddFocusWindow(_ spec: FocusWindowSpec) async -> Bool { calls.append("focus \(spec.id)"); return true }
+    func remoteAddFocusWindow(_ spec: FocusWindowSpec, serverNow: Date?) async -> Bool {
+        calls.append("focus \(spec.id)")
+        self.serverNow = serverNow
+        return true
+    }
 }
 
 @MainActor
@@ -23,5 +28,9 @@ final class RemoteApplierTests: XCTestCase {
         let focus = await RemoteApplier.apply(.focusWindow(spec), to: target)
         XCTAssertEqual([domain, app, on, focus], [true, false, true, true])
         XCTAssertEqual(target.calls, ["domain x.com", "app com.hnc.Discord", "on", "focus f1"])
+        XCTAssertNil(target.serverNow)
+        let server = Date(timeIntervalSince1970: 30)
+        _ = await RemoteApplier.apply(.focusWindow(spec), to: target, serverNow: server)
+        XCTAssertEqual(target.serverNow, server, "the server's time reaches the target")
     }
 }

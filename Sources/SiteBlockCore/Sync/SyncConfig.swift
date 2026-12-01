@@ -31,7 +31,8 @@ public struct SyncConfig: Codable, Equatable, Sendable {
             && apiKey.range(of: "^[A-Za-z0-9_-]{10,100}$", options: .regularExpression) != nil
     }
 
-    /// Which Firebase account sync state belongs to. A new project id or API key starts from a clean cursor.
+    /// Which Firebase account sync state belongs to. A new project id starts from a clean cursor; a new API key for
+    /// the same project keeps the handled command ids (`SyncEngine`).
     public var accountID: String { "\(projectID)/\(apiKey)" }
 
     /// `~/Library/Application Support/SiteBlock/sync.json`.

@@ -133,6 +133,74 @@ final class AppModelFocusTests: XCTestCase {
         XCTAssertEqual(model.activeFocusIDs, ["f1"])
     }
 
+    func testAWindowEndedEarlyStaysEndedAcrossARestart() async {
+        let (model, _, _, _, clock, dir) = make()
+        _ = await model.addFocusWindow(spec(length: 4 * 3600))
+        model.requestEndFocus("f1")
+        clock.advance(5 * 60)
+        model.tick()
+        let ended = await model.confirmPending()
+        XCTAssertTrue(ended)
+        let again = await model.addFocusWindow(spec(length: 4 * 3600))
+        XCTAssertFalse(again, "the ended window was accepted again")
+        let (restarted, hosts, _, _, _, _) = make(dir: dir, clock: clock)
+        let afterRestart = await restarted.remoteAddFocusWindow(spec(length: 4 * 3600))
+        XCTAssertFalse(afterRestart, "the ended window was accepted again after a restart")
+        XCTAssertTrue(restarted.focus.windows.isEmpty)
+        XCTAssertFalse(hosts.live.contains("x.com"))
+    }
+
+    func testTheClockAtAcceptanceNeitherShortensNorDelaysAWindow() async {
+        // Window t0 .. t0+8h. Real (server) time is t0+60.
+        let window = spec(length: 8 * 3600)
+        let server = t0.addingTimeInterval(60)
+        // Clock set forward to 1 minute before the end.
+        let (forward, fHosts, _, _, fClock, _) = make()
+        fClock.now = t0.addingTimeInterval(8 * 3600 - 60)
+        let fAdded = await forward.addFocusWindow(window, serverNow: server)
+        XCTAssertTrue(fAdded)
+        XCTAssertTrue(forward.isEnforcing)
+        fClock.now = server          // clock restored
+        fClock.uptime += 61          // 61 real seconds later
+        await forward.refreshFocus()
+        XCTAssertTrue(forward.isEnforcing, "a fast clock at acceptance shortened the window")
+        XCTAssertTrue(fHosts.live.contains("x.com"))
+        fClock.advance(8 * 3600 - 60 - 61 - 1)
+        await forward.refreshFocus()
+        XCTAssertTrue(forward.isEnforcing)
+        fClock.advance(2)
+        await forward.refreshFocus()
+        XCTAssertFalse(forward.isEnforcing, "ran past its planned end")
+        // Clock set back 2 hours: the window is already due and must start now, not 2 hours late.
+        let (back, bHosts, _, _, bClock, _) = make()
+        bClock.now = t0.addingTimeInterval(-2 * 3600)
+        let bAdded = await back.addFocusWindow(window, serverNow: server)
+        XCTAssertTrue(bAdded)
+        XCTAssertTrue(back.isEnforcing, "a slow clock at acceptance delayed the window")
+        XCTAssertTrue(bHosts.live.contains("x.com"))
+        bClock.advance(8 * 3600 - 60 - 1)
+        await back.refreshFocus()
+        XCTAssertTrue(back.isEnforcing)
+        bClock.advance(2)
+        await back.refreshFocus()
+        XCTAssertFalse(back.isEnforcing, "ran past its planned end")
+    }
+
+    func testWithoutServerTimeAcceptanceIsNeverBeforeTheCommandWasCreated() async {
+        let (model, hosts, _, _, clock, _) = make()
+        // Clock set back 2 hours; nell created the window at t0+60, after it started.
+        clock.now = t0.addingTimeInterval(-2 * 3600)
+        let window = FocusWindowSpec(id: "f1", templateID: "prop001", targets: [BlockTarget(kind: .domain, value: "x.com")],
+                                     startsAt: t0, endsAt: t0.addingTimeInterval(3600), createdAt: t0.addingTimeInterval(60))
+        let added = await model.addFocusWindow(window)
+        XCTAssertTrue(added)
+        XCTAssertTrue(model.isEnforcing, "a slow clock delayed the window")
+        XCTAssertTrue(hosts.live.contains("x.com"))
+        clock.advance(3600 - 60 + 1)
+        await model.refreshFocus()
+        XCTAssertFalse(model.isEnforcing)
+    }
+
     func testWindowsSurviveARestart() async {
         let (model, _, _, _, clock, dir) = make()
         _ = await model.addFocusWindow(spec())
@@ -360,6 +428,26 @@ final class AppModelFocusTests: XCTestCase {
         await model.turnBlockingOn()
         XCTAssertFalse(apps.live.contains { $0.lowercased().hasPrefix("com.apple.") })
         XCTAssertTrue(model.apps.isEmpty)
+    }
+
+    func testRemoteCantBlockTheSyncHosts() async {
+        let (model, hosts, _, _, _, _) = make()
+        await model.turnBlockingOn()
+        for host in ["firestore.googleapis.com", "securetoken.googleapis.com", "identitytoolkit.googleapis.com"] {
+            let fields: [String: FirestoreValue] = ["type": .string("add_block"), "devices": .array([.string("mac")]),
+                "createdAt": .integer(1), "createdBy": .string("nell"),
+                "target": .map(["kind": .string("domain"), "value": .string(host)])]
+            let parsed = CommandParser.parse(id: "c1", fields: fields, now: t0)
+            guard case .ignore = parsed.decision else { return XCTFail("\(host) not ignored: \(parsed.decision)") }
+            let direct = await model.remoteAddDomain(host)
+            XCTAssertFalse(direct, host)
+        }
+        let focus = await model.remoteAddFocusWindow(spec(targets: [BlockTarget(kind: .domain, value: "x.com"),
+                                                                    BlockTarget(kind: .domain, value: "firestore.googleapis.com")]))
+        XCTAssertFalse(focus)
+        XCTAssertTrue(model.focus.windows.isEmpty)
+        XCTAssertTrue(model.domains.isEmpty)
+        XCTAssertFalse(hosts.live.contains { $0.hasSuffix("googleapis.com") }, "\(hosts.live)")
     }
 
     func testRemoteCantBlockAnAppInstalledUnderSystem() async {

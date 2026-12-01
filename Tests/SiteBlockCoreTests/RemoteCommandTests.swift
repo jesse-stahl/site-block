@@ -64,7 +64,8 @@ final class RemoteCommandTests: XCTestCase {
         }
         XCTAssertEqual(focus(to: start.addingTimeInterval(3600)),
                        .apply(.focusWindow(FocusWindowSpec(id: "f1", templateID: "prop001", targets: [BlockTarget(kind: .domain, value: "x.com")],
-                                                           startsAt: start, endsAt: start.addingTimeInterval(3600)))))
+                                                           startsAt: start, endsAt: start.addingTimeInterval(3600),
+                                                           createdAt: Date(timeIntervalSince1970: 1)))))
         for end in [start.addingTimeInterval(13 * 3600), start, start.addingTimeInterval(-60)] {
             guard case .ignore = focus(to: end) else { return XCTFail("\(end) was not ignored") }
         }
@@ -84,6 +85,27 @@ final class RemoteCommandTests: XCTestCase {
             "targets": .array([target("domain", "x.com"), target("app", "com.apple.LocalAuthentication.UIAgent")]),
         ]), now: now).decision
         guard case .ignore = focus else { return XCTFail("a focus window naming a system app was not ignored") }
+    }
+
+    func testTheSyncHostsCantBeBlockedRemotely() {
+        for host in ["firestore.googleapis.com", "securetoken.googleapis.com", "identitytoolkit.googleapis.com", "googleapis.com",
+                     "google.com", "accounts.google.com", "gstatic.com", "googleusercontent.com", "firebaseio.com",
+                     "nell-abc.firebaseio.com", "firebaseapp.com", "captive.apple.com"] {
+            let decision = CommandParser.parse(id: "c1", fields: command("add_block", extra: ["target": target("domain", host)]), now: now).decision
+            guard case .ignore = decision else { return XCTFail("\(host) was not ignored") }
+            XCTAssertNil(CommandParser.target(["kind": .string("domain"), "value": .string(host)]), host)
+            XCTAssertFalse(RemoteDomainPolicy.isRemoteBlockable(host), host)
+        }
+        // Only whole labels match: a look-alike is an ordinary site.
+        for host in ["notgoogleapis.com", "googleapis.com.evil.net", "apple.com"] {
+            XCTAssertTrue(RemoteDomainPolicy.isRemoteBlockable(host), host)
+        }
+        let start = now.addingTimeInterval(600)
+        let focus = CommandParser.parse(id: "f1", fields: command("focus_window", extra: [
+            "startsAt": ms(start), "endsAt": ms(start.addingTimeInterval(3600)), "approvedProposalId": .string("prop001"),
+            "targets": .array([target("domain", "x.com"), target("domain", "identitytoolkit.googleapis.com")]),
+        ]), now: now).decision
+        guard case .ignore = focus else { return XCTFail("a focus window naming a sync host was not ignored") }
     }
 
     func testSystemAppsAreRemoteBlockableOnlyOutsideSystem() {

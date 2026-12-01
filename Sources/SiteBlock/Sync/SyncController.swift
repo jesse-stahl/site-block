@@ -52,7 +52,8 @@ final class SyncController: ObservableObject {
             lastError = "Couldn't save sync settings: \(error.localizedDescription)"
         }
         // A different project or key needs a fresh sign-in. Signing out through the old `DeviceAuth` also drops any
-        // refresh still in flight for the old account. The new engine starts from a clean cursor (`account`).
+        // refresh still in flight for the old account. The new engine starts from a clean cursor for a new project, and
+        // keeps the handled command ids when only the key changed (`account`, `project`).
         if accountChanged {
             try? auth?.signOut()
             try? tokens.save(nil)
@@ -130,7 +131,7 @@ final class SyncController: ObservableObject {
         let client = FirestoreClient(projectID: config.projectID, transport: URLSessionTransport(),
                                      token: { try await auth.idToken() }, onUnauthorized: { auth.invalidate() })
         let engine = SyncEngine(api: client, target: model, meter: meter, store: stateStore, appVersion: Self.appVersion,
-                                account: config.accountID)
+                                account: config.accountID, project: config.projectID)
         self.auth = auth
         self.engine = engine
         signedIn = auth.isSignedIn

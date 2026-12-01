@@ -478,9 +478,15 @@ public final class AppModel: ObservableObject {
 
     /// Accepts a focus window from nell. A strengthen action: instant. Returns true if it is scheduled
     /// (including when it already was).
+    ///
+    /// The time of acceptance sets both how long until the window starts and how long it protects, so it comes
+    /// from the server (`serverNow`) rather than the Mac's clock, which the user can set: a fast clock would
+    /// shorten the window and a slow one delay it. Without a server time it is the later of the Mac's clock and
+    /// when nell created the command.
     @discardableResult
-    public func addFocusWindow(_ spec: FocusWindowSpec) async -> Bool {
-        guard focus.add(spec, now: clock(), uptime: uptime(), bootSessionID: bootSessionID) else {
+    public func addFocusWindow(_ spec: FocusWindowSpec, serverNow: Date? = nil) async -> Bool {
+        let acceptedAt = serverNow ?? max(clock(), spec.createdAt ?? .distantPast)
+        guard focus.add(spec, now: acceptedAt, uptime: uptime(), bootSessionID: bootSessionID) else {
             return focus.windows.contains { $0.id == spec.id }
         }
         let saveError = persistFocus()
@@ -512,11 +518,11 @@ public final class AppModel: ObservableObject {
         friction.request(now: gateTime())
     }
 
-    /// The hosts to enforce: the list's (when blocking is on) plus every active window's domains.
+    /// The hosts to enforce: the list's (when blocking is on) plus every active window's domains (never a sync host).
     func effectiveHosts() -> [String] {
         var result = blockList.isBlocking ? blockList.allBlockedHosts() : []
         var seen = Set(result)
-        for domain in FocusSchedule.domains(in: activeFocusWindows) {
+        for domain in FocusSchedule.domains(in: activeFocusWindows) where RemoteDomainPolicy.isRemoteBlockable(domain) {
             for host in Domain.expand(domain) where seen.insert(host).inserted { result.append(host) }
         }
         return result

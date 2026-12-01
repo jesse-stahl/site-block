@@ -194,3 +194,6 @@ it can only be verified on a real Mac with the helper approved.
 8. Settings are locked while a focus window is active; the menu bar hint says so.
 9. **Sign out**. Confirm the Keychain item `today.siteblock.sync` is gone and `usage.json` holds no hours. Use the Mac for a few minutes: `usage.json` stays empty until you sign in again.
 10. Have nell send `add_block` for `com.apple.Safari`. It is acknowledged `ignored` and Safari keeps working.
+11. Have nell send `add_block` for `firestore.googleapis.com`. It is acknowledged `ignored`, `/etc/hosts` doesn't list it, and the next sync still works.
+12. Set the Mac's clock 2 hours ahead, then have nell start a 30-minute focus window starting now. It stays on for about 30 minutes, not less. Set the clock back.
+13. End a focus window early, then quit SiteBlock, delete `sync-state.json` and start it again. After the next sync the window doesn't come back, and a domain removed through the gate isn't re-added.

@@ -5,12 +5,14 @@ import Foundation
 final class FakeTransport: HTTPTransport, @unchecked Sendable {
     var requests: [URLRequest] = []
     var replies: [(Int, String)] = []
+    /// Headers on every reply.
+    var replyHeaders: [String: String] = [:]
 
     func send(_ request: URLRequest) async throws -> HTTPResponse {
         requests.append(request)
         guard !replies.isEmpty else { throw URLError(.notConnectedToInternet) }
         let (status, body) = replies.removeFirst()
-        return HTTPResponse(status: status, body: Data(body.utf8))
+        return HTTPResponse(status: status, body: Data(body.utf8), headers: replyHeaders)
     }
 
     /// The JSON body of request `index`.

@@ -1,20 +1,57 @@
 import Foundation
 
-/// What the engine remembers between runs (`sync-state.json`). Losing it is harmless: commands re-apply
-/// idempotently and acks that already exist are skipped.
+/// An ack still to send for a command already handled here.
+public struct PendingAck: Codable, Equatable, Sendable {
+    public let id: String
+    public let result: String
+
+    public init(id: String, result: String) {
+        self.id = id
+        self.result = result
+    }
+}
+
+/// What the engine remembers between runs (`sync-state.json`). If it is lost, commands this Mac already acked are
+/// still skipped (the engine checks its acks on the server before applying anything).
 public struct SyncState: Codable, Equatable, Sendable {
     /// Highest `createdAt` handled (never later than now plus `maxClockSkewMillis`); the next pass starts an hour
     /// before it and pages forward from there.
     public var cursor: Int64 = 0
-    /// Ids already handled (the last 1000).
+    /// Ids already handled (the last 1000). A command is handled once it is applied, even if its ack failed.
     public var seen: [String] = []
+    /// Acks that failed to send; retried at the start of every pass.
+    public var pendingAcks: [PendingAck] = []
     public var lastSyncAt: Date?
     public var lastUsageUploadAt: Date?
     public var lastError: String?
-    /// The `SyncConfig.accountID` this state was built under. Another account starts over.
+    /// The `SyncConfig.accountID` this state was built under.
     public var account: String?
+    /// The Firebase project id. Another project starts over; a new API key for the same project keeps the state.
+    public var project: String?
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case cursor, seen, pendingAcks, lastSyncAt, lastUsageUploadAt, lastError, account, project
+    }
+
+    /// Fields an older `sync-state.json` lacks fall back to empty, so loading it never throws the handled ids away.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cursor = try c.decodeIfPresent(Int64.self, forKey: .cursor) ?? 0
+        seen = try c.decodeIfPresent([String].self, forKey: .seen) ?? []
+        pendingAcks = try c.decodeIfPresent([PendingAck].self, forKey: .pendingAcks) ?? []
+        lastSyncAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncAt)
+        lastUsageUploadAt = try c.decodeIfPresent(Date.self, forKey: .lastUsageUploadAt)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        account = try c.decodeIfPresent(String.self, forKey: .account)
+        project = try c.decodeIfPresent(String.self, forKey: .project)
+    }
+
+    /// The project this state belongs to (older files only recorded `account`, "project/apiKey").
+    var resolvedProject: String? {
+        project ?? account.flatMap { $0.split(separator: "/", maxSplits: 1).first.map(String.init) }
+    }
 }
 
 public struct SyncReport: Equatable, Sendable {
@@ -50,23 +87,36 @@ public final class SyncEngine {
     private let store: JSONFileStore<SyncState>?
     private let appVersion: String
     private let clock: () -> Date
+    private let uptime: () -> TimeInterval
+    /// The server's time from the last page read this pass, with the monotonic reading when it arrived.
+    private var serverMark: (time: Date, uptime: TimeInterval)?
 
-    /// - Parameter account: the `SyncConfig.accountID`. Saved state from another project or API key is reset
-    ///   (cursor and seen ids), since its command ids and times mean nothing in this account.
+    /// - Parameters:
+    ///   - account: the `SyncConfig.accountID`.
+    ///   - project: the `SyncConfig.projectID`. Saved state from another project is reset (cursor, handled ids,
+    ///     pending acks), since its command ids and times mean nothing there. A new API key for the same project
+    ///     keeps it: those are the same commands, and re-applying one could undo what Jesse removed through the gate.
     public init(api: FirestoreAPI, target: StrengthenOnlyTarget, meter: UsageMeter, store: JSONFileStore<SyncState>?,
-                appVersion: String, account: String = "", clock: @escaping () -> Date = { Date() }) {
+                appVersion: String, account: String = "", project: String = "", clock: @escaping () -> Date = { Date() },
+                uptime: @escaping () -> TimeInterval = MonotonicClock.now) {
         self.api = api
         self.target = target
         self.meter = meter
         self.store = store
         self.appVersion = appVersion
         self.clock = clock
+        self.uptime = uptime
         let loaded = (try? store?.load()) ?? SyncState()
         if loaded.account == account {
             state = loaded
         } else {
-            state = SyncState()
+            if !project.isEmpty, loaded.resolvedProject == project {
+                state = loaded
+            } else {
+                state = SyncState()
+            }
             state.account = account
+            state.project = project.isEmpty ? nil : project
             try? store?.save(state)
         }
     }
@@ -143,35 +193,74 @@ public final class SyncEngine {
         return uploads.count
     }
 
+    /// Sends the acks that failed before, then pulls new commands. A failing ack never holds back new commands;
+    /// its error is still reported.
+    private func pullCommands(into report: inout SyncReport, isCurrent: () -> Bool) async throws {
+        serverMark = nil
+        let ackError = await retryPendingAcks(isCurrent: isCurrent)
+        try await pullPages(into: &report, isCurrent: isCurrent)
+        if let ackError { throw ackError }
+    }
+
+    private func retryPendingAcks(isCurrent: () -> Bool) async -> Error? {
+        for ack in state.pendingAcks {
+            guard isCurrent() else { return SyncError.notSignedIn }
+            do {
+                try await send(ack)
+            } catch {
+                return error
+            }
+        }
+        return nil
+    }
+
     /// Reads every command from an hour before the cursor on, a page at a time with a stable (createdAt, id)
     /// cursor, until a page comes back short.
-    private func pullCommands(into report: inout SyncReport, isCurrent: () -> Bool) async throws {
+    ///
+    /// A command is marked handled (and saved) as soon as it is applied, before its ack goes out, so a failed ack
+    /// never makes it apply again: the ack is queued and retried. Commands this Mac already acked on an earlier
+    /// run (state lost) are skipped without applying them.
+    private func pullPages(into report: inout SyncReport, isCurrent: () -> Bool) async throws {
         let ceiling = Int64(clock().timeIntervalSince1970 * 1000) + Self.maxClockSkewMillis
         state.cursor = min(state.cursor, ceiling)
         let since = max(0, state.cursor - Self.overlapMillis)
         var after: CommandCursor?
         var seen = Set(state.seen)
         for _ in 0..<Self.maxPages {
-            let docs = try await api.commands(since: since, after: after, limit: Self.pageSize)
-            for doc in docs where !seen.contains(doc.id) && Self.isSafeID(doc.id) {
+            let page = try await api.commands(since: since, after: after, limit: Self.pageSize)
+            let docs = page.documents
+            if let time = page.serverTime { serverMark = (time, uptime()) }
+            let fresh = docs.filter { !seen.contains($0.id) && Self.isSafeID($0.id) }
+            let acked = fresh.isEmpty ? [] : try await api.ackedIDs(fresh.map(\.id))
+            for doc in fresh {
                 guard isCurrent() else { throw SyncError.notSignedIn }
-                let parsed = CommandParser.parse(id: doc.id, fields: doc.fields, now: clock())
-                switch parsed.decision {
-                case .notForThisDevice:
-                    break
-                case .ignore:
-                    try await ack(doc.id, "ignored")
-                    report.ignored.append(doc.id)
-                case .apply(let command):
-                    let ok = await RemoteApplier.apply(command, to: target)
-                    guard isCurrent() else { throw SyncError.notSignedIn }
-                    try await ack(doc.id, ok ? "applied" : "ignored")
-                    if ok { report.applied.append(doc.id) } else { report.ignored.append(doc.id) }
+                let parsed = CommandParser.parse(id: doc.id, fields: doc.fields, now: serverNow() ?? clock())
+                var result: String?
+                if !acked.contains(doc.id) {
+                    switch parsed.decision {
+                    case .notForThisDevice:
+                        break
+                    case .ignore:
+                        result = "ignored"
+                        report.ignored.append(doc.id)
+                    case .apply(let command):
+                        let ok = await RemoteApplier.apply(command, to: target, serverNow: serverNow())
+                        result = ok ? "applied" : "ignored"
+                        if ok { report.applied.append(doc.id) } else { report.ignored.append(doc.id) }
+                    }
                 }
                 state.cursor = max(state.cursor, min(parsed.createdAt, ceiling))
                 seen.insert(doc.id)
                 state.seen.append(doc.id)
                 if state.seen.count > Self.maxSeen { state.seen.removeFirst(state.seen.count - Self.maxSeen) }
+                let ack = result.map { PendingAck(id: doc.id, result: $0) }
+                if let ack {
+                    state.pendingAcks.append(ack)
+                    if state.pendingAcks.count > Self.maxSeen { state.pendingAcks.removeFirst(state.pendingAcks.count - Self.maxSeen) }
+                }
+                try? store?.save(state)
+                guard isCurrent() else { throw SyncError.notSignedIn }
+                if let ack { try await send(ack) }
             }
             guard docs.count >= Self.pageSize, let last = docs.last else { return }
             let next = CommandCursor(createdAt: last.fields["createdAt"]?.int64Value ?? 0, id: last.id)
@@ -180,13 +269,21 @@ public final class SyncEngine {
         }
     }
 
-    private func ack(_ id: String, _ result: String) async throws {
+    /// The server's time now: its last reading plus the monotonic time since. Nil until a page brought one.
+    private func serverNow() -> Date? {
+        serverMark.map { $0.time.addingTimeInterval(max(0, uptime() - $0.uptime)) }
+    }
+
+    /// Creates the ack and drops it from the queue. A 403 or 409 means it already exists or the command was
+    /// deleted: nothing to retry. Any other failure leaves it queued.
+    private func send(_ ack: PendingAck) async throws {
         do {
-            try await api.commit([FirestoreWrite(path: "devices/\(SyncConfig.deviceID)/acks/\(id)", fields: ["result": .string(result)],
+            try await api.commit([FirestoreWrite(path: "devices/\(SyncConfig.deviceID)/acks/\(ack.id)", fields: ["result": .string(ack.result)],
                                                  serverTimeField: "appliedAt", mustNotExist: true)])
         } catch SyncError.http(let status, _) where status == 403 || status == 409 {
-            // Already acknowledged, or the command was deleted: nothing to retry.
+            // Already acknowledged, or the command was deleted.
         }
+        state.pendingAcks.removeAll { $0.id == ack.id }
     }
 
     static func isSafeID(_ id: String) -> Bool {

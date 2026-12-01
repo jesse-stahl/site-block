@@ -131,6 +131,23 @@ final class FocusScheduleTests: XCTestCase {
         XCTAssertEqual(s.windows.map(\.id), ["b"])
     }
 
+    func testAWindowEndedEarlyIsNeverAddedAgain() throws {
+        var s = FocusSchedule()
+        XCTAssertTrue(s.add(spec(), now: t0, uptime: 0, bootSessionID: "b1"))
+        XCTAssertTrue(s.endEarly("f1"))
+        XCTAssertFalse(s.add(spec(), now: t0, uptime: 0, bootSessionID: "b1"), "an ended window came back")
+        XCTAssertTrue(s.windows.isEmpty)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("siteblock-focus-\(UUID().uuidString)/focus.json")
+        let store = FocusScheduleStore(url: url)
+        try store.save(s)
+        var loaded = try store.load()
+        XCTAssertEqual(loaded.endedEarly, ["f1"])
+        XCTAssertFalse(loaded.add(spec(), now: t0, uptime: 0, bootSessionID: "b1"), "the ended id wasn't saved")
+        // An older focus.json without the list still loads.
+        let old = try JSONDecoder().decode(FocusSchedule.self, from: Data(#"{"windows":[]}"#.utf8))
+        XCTAssertEqual(old, FocusSchedule())
+    }
+
     func testStoreRoundTrips() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("siteblock-focus-\(UUID().uuidString)/focus.json")

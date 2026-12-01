@@ -10,14 +10,15 @@ public protocol StrengthenOnlyTarget: AnyObject {
     func remoteAddApp(_ bundleID: String) async -> Bool
     /// Turn blocking on. True if blocking is on afterwards.
     func remoteTurnBlockingOn() async -> Bool
-    /// Accept a focus window that ends by itself. True if it is scheduled afterwards.
-    func remoteAddFocusWindow(_ spec: FocusWindowSpec) async -> Bool
+    /// Accept a focus window that ends by itself. True if it is scheduled afterwards. `serverNow` is the server's
+    /// time (nil if unknown): acceptance is measured from it, not from the Mac's clock.
+    func remoteAddFocusWindow(_ spec: FocusWindowSpec, serverNow: Date?) async -> Bool
 }
 
 @MainActor
 public enum RemoteApplier {
     /// Applies one parsed command through the strengthen-only target. Returns whether it is now in force.
-    public static func apply(_ command: RemoteCommand, to target: StrengthenOnlyTarget) async -> Bool {
+    public static func apply(_ command: RemoteCommand, to target: StrengthenOnlyTarget, serverNow: Date? = nil) async -> Bool {
         switch command {
         case .addBlock(let blockTarget):
             if blockTarget.kind == .domain { return await target.remoteAddDomain(blockTarget.value) }
@@ -25,7 +26,7 @@ public enum RemoteApplier {
         case .blockingOn:
             return await target.remoteTurnBlockingOn()
         case .focusWindow(let spec):
-            return await target.remoteAddFocusWindow(spec)
+            return await target.remoteAddFocusWindow(spec, serverNow: serverNow)
         }
     }
 }
