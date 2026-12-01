@@ -6,6 +6,7 @@ private final class FakeAPI: FirestoreAPI {
     var writes: [[FirestoreWrite]] = []
     var docs: [FirestoreDocument] = []
     var queries: [Int64] = []
+    var pages: [CommandCursor?] = []
     var ackStatus: Int?
     var offline = false
 
@@ -15,10 +16,15 @@ private final class FakeAPI: FirestoreAPI {
         writes.append(batch)
     }
 
-    func commands(since createdAt: Int64, limit: Int) async throws -> [FirestoreDocument] {
+    /// Like Firestore: `createdAt >= since`, ordered by (createdAt, id), after the cursor, at most `limit`.
+    func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> [FirestoreDocument] {
         if offline { throw URLError(.notConnectedToInternet) }
         queries.append(createdAt)
-        return docs.filter { ($0.fields["createdAt"]?.int64Value ?? 0) >= createdAt }
+        pages.append(after)
+        func key(_ doc: FirestoreDocument) -> (Int64, String) { (doc.fields["createdAt"]?.int64Value ?? 0, doc.id) }
+        let sorted = docs.filter { key($0).0 >= createdAt }.sorted { key($0) < key($1) }
+        let rest = after.map { cursor in sorted.filter { key($0) > (cursor.createdAt, cursor.id) } } ?? sorted
+        return Array(rest.prefix(limit))
     }
 
     var acks: [String: String] {
@@ -34,9 +40,10 @@ private final class FakeAPI: FirestoreAPI {
 private final class FakeTarget: StrengthenOnlyTarget {
     var calls: [String] = []
     var appResult = true
-    func remoteAddDomain(_ domain: String) async -> Bool { calls.append("domain \(domain)"); return true }
+    var onApply: () -> Void = {}
+    func remoteAddDomain(_ domain: String) async -> Bool { calls.append("domain \(domain)"); onApply(); return true }
     func remoteAddApp(_ bundleID: String) async -> Bool { calls.append("app \(bundleID)"); return appResult }
-    func remoteTurnBlockingOn() async -> Bool { calls.append("on"); return true }
+    func remoteTurnBlockingOn() async -> Bool { calls.append("on"); onApply(); return true }
     func remoteAddFocusWindow(_ spec: FocusWindowSpec) async -> Bool { calls.append("focus \(spec.id)"); return true }
 }
 
@@ -62,6 +69,7 @@ final class SyncEngineTests: XCTestCase {
 
     func testHeartbeatAndUsageGoUpFirstThenEvery15Minutes() async {
         let api = FakeAPI(), clock = ManualClock(), meter = UsageMeter(store: nil)
+        meter.startSession(at: clock.now)
         meter.record(app: "com.apple.Safari", host: "https://www.reddit.com/r/swift?q=1", seconds: 5, at: clock.now)
         let engine = make(api, FakeTarget(), meter: meter, clock: clock)
         let first = await engine.syncOnce()
@@ -159,5 +167,99 @@ final class SyncEngineTests: XCTestCase {
         await make(api, target).syncOnce()
         XCTAssertTrue(target.calls.isEmpty)
         XCTAssertTrue(api.acks.isEmpty)
+    }
+
+    func testPagesThroughMoreThanAPageInsideTheOverlap() async {
+        let api = FakeAPI(), target = FakeTarget()
+        // 250 commands within a few minutes, all for this Mac: more than one page, all inside the 1-hour overlap.
+        api.docs = (0..<250).map { i in command("c\(i)", "add_block", createdAt: 10_000_000 + Int64(i) * 1000, extra: domain("d\(i).com")) }
+        let engine = make(api, target)
+        await engine.syncOnce(forceUsage: false)
+        XCTAssertEqual(target.calls.count, 250, "commands after the first page were never applied")
+        XCTAssertEqual(api.pages.count, 2)
+        XCTAssertEqual(api.pages.last, CommandCursor(createdAt: 10_000_000 + 199_000, id: "c199"))
+        await engine.syncOnce(forceUsage: false)
+        XCTAssertEqual(target.calls.count, 250)
+    }
+
+    func testPagingIsStableWhenManyCommandsShareATimestamp() async {
+        let api = FakeAPI(), target = FakeTarget()
+        api.docs = (0..<450).map { i in command(String(format: "c%03d", i), "add_block", createdAt: 10_000_000, extra: domain("d\(i).com")) }
+        await make(api, target).syncOnce()
+        XCTAssertEqual(target.calls.count, 450)
+        XCTAssertEqual(Set(target.calls).count, 450)
+    }
+
+    func testAFarFutureCreatedAtCantStallTheCursor() async {
+        let api = FakeAPI(), target = FakeTarget(), clock = ManualClock()
+        let nowMs = Int64(clock.now.timeIntervalSince1970 * 1000)
+        api.docs = [command("future", "blocking_on", createdAt: nowMs + 10 * 365 * 86_400_000)]
+        let engine = make(api, target, clock: clock)
+        await engine.syncOnce()
+        XCTAssertLessThanOrEqual(engine.state.cursor, nowMs + SyncEngine.maxClockSkewMillis)
+        api.docs.append(command("c2", "add_block", createdAt: nowMs - 60_000, extra: domain("reddit.com")))
+        clock.now = clock.now.addingTimeInterval(300)
+        await engine.syncOnce()
+        XCTAssertEqual(target.calls, ["on", "domain reddit.com"])
+    }
+
+    func testAUsageFailureStillPullsCommands() async {
+        let api = FailingUsageAPI(), target = FakeTarget(), meter = UsageMeter(store: nil), clock = ManualClock()
+        meter.startSession(at: clock.now)
+        meter.record(app: "com.apple.Safari", host: nil, seconds: 5, at: clock.now)
+        api.docs = [command("c1", "blocking_on")]
+        let engine = SyncEngine(api: api, target: target, meter: meter, store: nil, appVersion: "1", clock: { clock.now })
+        let report = await engine.syncOnce()
+        XCTAssertEqual(target.calls, ["on"], "blocking_on not applied because the usage upload failed")
+        XCTAssertNotNil(report.error, "the usage failure is still reported")
+        XCTAssertNil(engine.state.lastUsageUploadAt, "usage is retried next time")
+        XCTAssertEqual(report.applied, ["c1"])
+    }
+
+    func testSigningOutMidPassStopsTheSync() async {
+        let api = FakeAPI(), target = FakeTarget()
+        api.docs = [command("c1", "blocking_on"), command("c2", "add_block", createdAt: 10_000_100, extra: domain("x.com")),
+                    command("c3", "add_block", createdAt: 10_000_200, extra: domain("y.com"))]
+        var signedOut = false
+        target.onApply = { signedOut = true }
+        let engine = make(api, target)
+        let report = await engine.syncOnce(isCurrent: { !signedOut })
+        XCTAssertEqual(target.calls, ["on"], "kept applying commands after sign-out")
+        XCTAssertTrue(api.acks.isEmpty, "kept writing after sign-out")
+        XCTAssertEqual(report.error, SyncError.notSignedIn.errorDescription)
+    }
+
+    func testChangingTheProjectOrKeyResetsTheCursorAndSeenIds() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("siteblock-sync-\(UUID().uuidString)/sync-state.json")
+        let store = JSONFileStore<SyncState>(url: url, empty: { SyncState() })
+        let api = FakeAPI(), target = FakeTarget()
+        api.docs = [command("c1", "blocking_on", createdAt: 10_000_500)]
+        func engine(_ config: SyncConfig) -> SyncEngine {
+            SyncEngine(api: api, target: target, meter: UsageMeter(store: nil), store: store, appVersion: "1",
+                       account: config.accountID, clock: { ManualClock().now })
+        }
+        let first = SyncConfig(projectID: "nell-abc", apiKey: "AIzaTESTKEY123")
+        await engine(first).syncOnce()
+        XCTAssertEqual(engine(first).state.seen, ["c1"], "same account: state kept")
+        let otherProject = engine(SyncConfig(projectID: "nell-xyz", apiKey: "AIzaTESTKEY123"))
+        XCTAssertEqual(otherProject.state.cursor, 0)
+        XCTAssertTrue(otherProject.state.seen.isEmpty)
+        await otherProject.syncOnce()
+        XCTAssertEqual(target.calls, ["on", "on"], "the new project's c1 is a different command")
+        let otherKey = engine(SyncConfig(projectID: "nell-xyz", apiKey: "AIzaOTHERKEY99"))
+        XCTAssertEqual(otherKey.state.cursor, 0)
+        XCTAssertTrue(otherKey.state.seen.isEmpty)
+        XCTAssertTrue((try? store.load())?.seen.isEmpty ?? false, "the reset is saved")
+    }
+}
+
+@MainActor
+private final class FailingUsageAPI: FirestoreAPI {
+    var docs: [FirestoreDocument] = []
+    func commit(_ batch: [FirestoreWrite]) async throws {
+        if batch.contains(where: { $0.path.contains("/usage/") }) { throw SyncError.http(403, "PERMISSION_DENIED") }
+    }
+    func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> [FirestoreDocument] {
+        after == nil ? docs : []
     }
 }

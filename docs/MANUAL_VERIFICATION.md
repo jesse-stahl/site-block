@@ -186,7 +186,11 @@ it can only be verified on a real Mac with the helper approved.
 3. Have nell block a domain. It appears in the list within 5 minutes and `devices/mac/acks/<id>` shows `applied`.
 4. With blocking off, start a 15-minute focus window from nell. The sites are blocked, then unblocked by themselves at the end.
 5. During a window, try **End early…**. The full wait, confirm window and password all apply.
-6. During a window, move the Mac's clock forward 2 hours. The window stays on.
+6. During a window, move the Mac's clock forward 2 hours, then back 3 hours. The window stays on, settings stay locked, and no password prompt appears.
+   - Start a 30-minute window, then sleep the Mac for 40 minutes. On wake the window is over within 5 seconds.
+   - Start a 30-minute window, wait 5 minutes, move the clock forward 2 hours and restart. After login the window is still on and ends about 25 minutes of uptime later; the menu shows "+N min for time the Mac was off".
+   - With blocking on, start **Turn off**, then move the clock forward 10 minutes. The wait still has about 5 minutes left.
 7. Delete a command in the console. Nothing on the Mac changes.
 8. Settings are locked while a focus window is active; the menu bar hint says so.
-9. **Sign out**. Confirm the Keychain item `today.siteblock.sync` is gone.
+9. **Sign out**. Confirm the Keychain item `today.siteblock.sync` is gone and `usage.json` holds no hours. Use the Mac for a few minutes: `usage.json` stays empty until you sign in again.
+10. Have nell send `add_block` for `com.apple.Safari`. It is acknowledged `ignored` and Safari keeps working.

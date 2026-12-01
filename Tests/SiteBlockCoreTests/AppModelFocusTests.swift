@@ -31,7 +31,7 @@ final class AppModelFocusTests: XCTestCase {
 
     let t0 = Date(timeIntervalSince1970: 1_796_126_400)
 
-    private func make(dir: URL? = nil, boot: String = "boot-1", clock: TwoClocks? = nil)
+    private func make(dir: URL? = nil, boot: String = "boot-1", clock: TwoClocks? = nil, locate: @escaping (String) -> [URL] = { _ in [] })
         -> (AppModel, LiveHosts, LiveApps, CountingAuth, TwoClocks, URL) {
         let dir = dir ?? FileManager.default.temporaryDirectory.appendingPathComponent("siteblock-focus-\(UUID().uuidString)")
         let clock = clock ?? TwoClocks()
@@ -39,7 +39,7 @@ final class AppModelFocusTests: XCTestCase {
         let model = AppModel(store: BlockListStore(url: dir.appendingPathComponent("blocklist.json")), hosts: hosts, auth: auth, apps: apps,
                              clock: { clock.now },
                              focusStore: FocusScheduleStore(url: dir.appendingPathComponent("focus.json")),
-                             uptime: { clock.uptime }, bootSessionID: boot)
+                             uptime: { clock.uptime }, bootSessionID: boot, locateApp: locate)
         return (model, hosts, apps, auth, clock, dir)
     }
 
@@ -143,16 +143,120 @@ final class AppModelFocusTests: XCTestCase {
         _ = model
     }
 
-    func testANewBootFallsBackToTheWallClock() async {
+    func testClockForwardAndARebootDontEndAWindowEarly() async {
         let (model, _, _, _, clock, dir) = make()
-        _ = await model.addFocusWindow(spec())
-        clock.now = clock.now.addingTimeInterval(3601)
-        clock.uptime = 5
+        _ = await model.addFocusWindow(spec(length: 2 * 3600))
+        clock.advance(600)
+        await model.refreshFocus()
+        // Move the clock 10 hours forward and reboot: uptime starts again near zero in a new boot.
+        clock.now = clock.now.addingTimeInterval(10 * 3600)
+        clock.uptime = 30
+        let (again, hosts, _, _, _, _) = make(dir: dir, boot: "boot-2", clock: clock)
+        await again.reconcileOnLaunch()
+        XCTAssertTrue(again.isEnforcing, "a reboot after moving the clock forward ended the window")
+        XCTAssertTrue(hosts.live.contains("x.com"))
+        // It resumes from the last checkpoint (600 s in) and doesn't count the downtime.
+        clock.uptime += 6600 - 10
+        await again.refreshFocus()
+        XCTAssertTrue(again.isEnforcing)
+        if let window = again.focus.windows.first, let left = again.focusRemaining(window) {
+            XCTAssertEqual(left, 10, accuracy: 6)
+        } else {
+            XCTFail("no remaining time")
+        }
+        clock.uptime += 15
+        await again.refreshFocus()
+        XCTAssertFalse(again.isEnforcing)
+        XCTAssertEqual(hosts.live, [])
+        _ = model
+    }
+
+    func testAWindowThatNeverStartedIsDroppedIfItsEndPassedWhileTheMacWasOff() async {
+        let (model, _, _, _, clock, dir) = make()
+        _ = await model.addFocusWindow(spec(start: 1800))
+        clock.now = clock.now.addingTimeInterval(3 * 3600)
+        clock.uptime = 30
         let (again, hosts, _, _, _, _) = make(dir: dir, boot: "boot-2", clock: clock)
         await again.reconcileOnLaunch()
         XCTAssertTrue(again.focus.windows.isEmpty)
         XCTAssertEqual(hosts.live, [])
         _ = model
+    }
+
+    func testSettingTheClockBackKeepsAnActiveWindow() async {
+        let (model, hosts, _, auth, clock, _) = make()
+        _ = await model.addFocusWindow(spec(length: 12 * 3600))
+        clock.advance(600)
+        await model.refreshFocus()
+        XCTAssertTrue(hosts.live.contains("x.com"))
+        // Move the wall clock back 1 hour, to before the window's start; the monotonic clock keeps going.
+        clock.now = clock.now.addingTimeInterval(-3600)
+        clock.uptime += 5
+        await model.verifyEnforcement()
+        await model.refreshFocus()
+        XCTAssertTrue(hosts.live.contains("x.com"), "moving the clock back lifted the focus block without the gate")
+        XCTAssertTrue(model.isEnforcing)
+        XCTAssertFalse(model.canChangeSettings)
+        XCTAssertEqual(auth.calls, 0)
+        XCTAssertEqual(model.activeFocusIDs, ["f1"])
+    }
+
+    func testAPendingWindowStillStartsWhenTheClockIsSetBack() async {
+        let (model, hosts, _, _, clock, _) = make()
+        _ = await model.addFocusWindow(spec(start: 1800))
+        clock.now = clock.now.addingTimeInterval(-3600)
+        clock.uptime += 1800
+        await model.refreshFocus()
+        XCTAssertTrue(hosts.live.contains("x.com"))
+    }
+
+    func testSleepDoesNotExtendAWindow() async {
+        let (model, hosts, _, _, clock, _) = make()
+        _ = await model.addFocusWindow(spec(length: 2 * 3600))
+        // The Mac sleeps 10 hours. The monotonic clock the model uses includes sleep, like the wall clock.
+        clock.advance(10 * 3600)
+        await model.refreshFocus()
+        XCTAssertFalse(model.isEnforcing, "a 2 h window still blocks 10 h later")
+        XCTAssertEqual(hosts.live, [])
+    }
+
+    func testTheMonotonicClockIncludesSleep() {
+        // mach_continuous_time keeps counting while asleep, so it never trails systemUptime (which stops).
+        XCTAssertGreaterThanOrEqual(MonotonicClock.now() + 1, ProcessInfo.processInfo.systemUptime)
+        let a = MonotonicClock.now(), b = MonotonicClock.now()
+        XCTAssertGreaterThanOrEqual(b, a)
+    }
+
+    func testMovingTheWallClockForwardDoesNotSatisfyTheWait() async {
+        let (model, _, _, auth, clock, _) = make()
+        await model.addDomain("reddit.com")
+        await model.turnBlockingOn()
+        model.requestTurnOff()
+        clock.now = clock.now.addingTimeInterval(301)
+        model.tick()
+        XCTAssertNotNil(model.cooldownRemaining)
+        let early = await model.confirmPending()
+        XCTAssertFalse(early, "moving the clock forward skipped the 5-minute wait")
+        XCTAssertEqual(auth.calls, 0)
+        XCTAssertTrue(model.isBlocking)
+        clock.uptime += 300
+        model.tick()
+        let ok = await model.confirmPending()
+        XCTAssertTrue(ok)
+    }
+
+    func testMovingTheWallClockBackDoesNotExtendTheConfirmWindow() async {
+        let (model, _, _, _, clock, _) = make()
+        await model.addDomain("reddit.com")
+        await model.turnBlockingOn()
+        model.requestTurnOff()
+        clock.uptime += 300 + 121
+        clock.now = clock.now.addingTimeInterval(-3600)
+        model.tick()
+        XCTAssertEqual(model.pending, nil)
+        let late = await model.confirmPending()
+        XCTAssertFalse(late)
+        XCTAssertTrue(model.isBlocking)
     }
 
     func testTheGateCantBeShortenedWhileAWindowIsActive() async {
@@ -192,5 +296,34 @@ final class AppModelFocusTests: XCTestCase {
         XCTAssertTrue(focus)
         XCTAssertTrue(again)
         XCTAssertEqual(model.focus.windows.count, 1)
+    }
+
+    func testRemoteCantBlockTheAuthPromptAgent() async {
+        let (model, _, apps, _, _, _) = make()
+        let doc: [String: FirestoreValue] = ["devices": .array([.string("mac")]), "createdBy": .string("nell"), "type": .string("add_block"),
+            "target": .map(["kind": .string("app"), "value": .string("com.apple.LocalAuthentication.UIAgent")])]
+        if case .apply(let cmd) = CommandParser.parse(id: "x", fields: doc, now: t0).decision {
+            _ = await RemoteApplier.apply(cmd, to: model)
+        }
+        let direct = await model.remoteAddApp("com.apple.LocalAuthentication.UIAgent")
+        XCTAssertFalse(direct)
+        let safari = await model.remoteAddApp("com.apple.Safari")
+        XCTAssertFalse(safari, "no com.apple.* app may be blocked remotely")
+        let focus = await model.remoteAddFocusWindow(spec(targets: [BlockTarget(kind: .app, value: "com.apple.SecurityAgent")]))
+        XCTAssertFalse(focus)
+        await model.turnBlockingOn()
+        XCTAssertFalse(apps.live.contains { $0.lowercased().hasPrefix("com.apple.") })
+        XCTAssertTrue(model.apps.isEmpty)
+    }
+
+    func testRemoteCantBlockAnAppInstalledUnderSystem() async {
+        let (model, _, _, _, _, _) = make(locate: { $0 == "org.example.Tool" ? [URL(fileURLWithPath: "/System/Applications/Tool.app")] : [] })
+        let tool = await model.remoteAddApp("org.example.Tool")
+        XCTAssertFalse(tool)
+        let focus = await model.remoteAddFocusWindow(spec(targets: [BlockTarget(kind: .app, value: "org.example.Tool")]))
+        XCTAssertFalse(focus)
+        let discord = await model.remoteAddApp("com.hnc.Discord")
+        XCTAssertTrue(discord)
+        XCTAssertEqual(model.apps.map(\.bundleID), ["com.hnc.Discord"])
     }
 }

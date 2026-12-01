@@ -36,10 +36,28 @@ public enum AppBlockPolicy {
         "com.apple.finder", "com.apple.systempreferences", "com.apple.terminal",
         "com.apple.activitymonitor", "com.apple.dock", "com.apple.loginwindow",
         "com.apple.systemuiserver", "com.apple.controlcenter",
+        // The password and Touch ID prompts. Killing them would make the weaken gate impossible to pass.
+        "com.apple.securityagent", "com.apple.localauthentication.uiagent", "com.apple.authorizationhost",
+        "com.apple.authd",
     ]
 
     /// True if `bundleID` (any casing) may be blocked.
     public static func isBlockable(_ bundleID: String) -> Bool {
         !neverBlock.contains(bundleID.lowercased())
+    }
+
+    /// True if a synced (remote) command may block `bundleID`: never a system app, meaning any `com.apple.*` id
+    /// or an app whose bundle lives under `/System` (`locations` are where Launch Services finds it). Blocking
+    /// one could kill the password prompt the gate needs.
+    public static func isRemoteBlockable(_ bundleID: String, locations: [URL] = []) -> Bool {
+        let id = bundleID.lowercased()
+        guard isBlockable(id), !id.hasPrefix("com.apple.") else { return false }
+        return !locations.contains(where: isSystemLocation)
+    }
+
+    /// Under `/System`, except the data volume's firmlinked mirror of `/Applications` and the home folders.
+    static func isSystemLocation(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return path.hasPrefix("/System/") && !path.hasPrefix("/System/Volumes/Data/")
     }
 }

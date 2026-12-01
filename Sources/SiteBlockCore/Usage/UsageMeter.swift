@@ -18,10 +18,13 @@ public struct UsageLedger: Codable, Equatable, Sendable {
     public var hours: [String: UsageBucket]
     /// Hour key → the revision last uploaded.
     public var uploadedRevision: [String: Int]
+    /// When the current nell sync sign-in started; nil while signed out. Nothing is recorded or uploaded without it.
+    public var sessionStart: Date?
 
-    public init(hours: [String: UsageBucket] = [:], uploadedRevision: [String: Int] = [:]) {
+    public init(hours: [String: UsageBucket] = [:], uploadedRevision: [String: Int] = [:], sessionStart: Date? = nil) {
         self.hours = hours
         self.uploadedRevision = uploadedRevision
+        self.sessionStart = sessionStart
     }
 }
 
@@ -46,7 +49,9 @@ public enum UsageHourKey {
 }
 
 /// Totals foreground time per hour. Only valid bundle ids and normalized domains are ever stored, so nothing
-/// else can be uploaded. Not thread-safe: the app uses it on the main actor.
+/// else can be uploaded. It records only during a nell sync session (`startSession` at sign-in, `endSession` at
+/// sign-out), so nothing from before the current sign-in is ever uploaded. Not thread-safe: the app uses it on
+/// the main actor.
 public final class UsageMeter {
 
     public static let maxApps = 100
@@ -62,6 +67,21 @@ public final class UsageMeter {
         ledger = (try? store?.load()) ?? UsageLedger()
     }
 
+    /// True while signed in to nell sync.
+    public var isRecording: Bool { ledger.sessionStart != nil }
+
+    /// Starts a sign-in session at `date`: anything stored before it is dropped, and only time from `date` on counts.
+    public func startSession(at date: Date) {
+        ledger = UsageLedger(sessionStart: date)
+        try? save()
+    }
+
+    /// Ends the session (sign-out): deletes all stored usage, sent or not, and records nothing until the next one.
+    public func endSession() {
+        ledger = UsageLedger()
+        try? save()
+    }
+
     /// `~/Library/Application Support/SiteBlock/usage.json`.
     public static func defaultURL() -> URL {
         BlockListStore.defaultURL().deletingLastPathComponent().appendingPathComponent("usage.json")
@@ -70,7 +90,7 @@ public final class UsageMeter {
     /// Adds `seconds` of foreground time to `app` and, when a browser showed a site, to its host. The host
     /// (even a full URL) is reduced with `Domain.normalize`; anything that isn't a valid id or domain is dropped.
     public func record(app: String?, host: String?, seconds: Int, at date: Date) {
-        guard seconds > 0 else { return }
+        guard seconds > 0, let start = ledger.sessionStart, date >= start else { return }
         let key = UsageHourKey.key(for: date)
         var bucket = ledger.hours[key] ?? UsageBucket()
         var changed = false
@@ -89,7 +109,8 @@ public final class UsageMeter {
 
     /// Hours within the last week that changed since their last upload, oldest first, capped to the top entries.
     public func pendingUploads(now: Date) -> [UsageUpload] {
-        let cutoff = UsageHourKey.key(for: now.addingTimeInterval(-Self.retention))
+        guard let start = ledger.sessionStart else { return [] }
+        let cutoff = max(UsageHourKey.key(for: now.addingTimeInterval(-Self.retention)), UsageHourKey.key(for: start))
         return ledger.hours.keys.sorted().compactMap { key in
             guard key >= cutoff, let bucket = ledger.hours[key], bucket.revision > (ledger.uploadedRevision[key] ?? 0) else { return nil }
             return UsageUpload(hour: key, apps: Self.top(bucket.apps, Self.maxApps), domains: Self.top(bucket.domains, Self.maxDomains),

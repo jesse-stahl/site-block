@@ -373,9 +373,15 @@ struct MenuBarView: View {
         }
     }
 
+    /// The planned end. A window counts protected time, not the clock, so after the Mac was off it runs longer.
     private func focusTimes(_ window: FocusWindow) -> String {
         let end = window.endsAt.formatted(date: .omitted, time: .shortened)
-        if model.activeFocusIDs.contains(window.id) { return "On until \(end)" }
+        if model.activeFocusIDs.contains(window.id) {
+            let left = model.focusRemaining(window) ?? 0
+            let extra = left - max(0, window.endsAt.timeIntervalSince(Date()))
+            if extra >= 60 { return "On until \(end), +\(Int(extra / 60)) min for time the Mac was off" }
+            return "On until \(end)"
+        }
         return "\(window.startsAt.formatted(date: .abbreviated, time: .shortened)) to \(end)"
     }
 

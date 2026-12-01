@@ -13,6 +13,9 @@ public final class DeviceAuth {
     private let tokens: TokenStoring
     private let clock: () -> Date
     private var cached: (token: String, expires: Date)?
+    /// Bumped by every sign-in and sign-out. A reply that arrives for an older session is dropped: it saves no
+    /// token, caches nothing and returns nothing, so a refresh racing a sign-out can't sign this Mac back in.
+    public private(set) var session = 0
 
     public init(config: SyncConfig, transport: HTTPTransport, tokens: TokenStoring, clock: @escaping () -> Date = { Date() }) {
         self.config = config
@@ -25,10 +28,13 @@ public final class DeviceAuth {
 
     public func signIn(password: String) async throws {
         guard config.isComplete else { throw SyncError.notConfigured }
+        session += 1
+        let current = session
         let payload: [String: Any] = ["email": SyncConfig.email, "password": password, "returnSecureToken": true]
         let body = try JSONSerialization.data(withJSONObject: payload)
         let json = try await post("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=\(Self.encode(config.apiKey))",
                                   contentType: "application/json", body: body)
+        guard current == session else { throw SyncError.notSignedIn }
         guard let id = json["idToken"] as? String, let refresh = json["refreshToken"] as? String else { throw SyncError.badResponse }
         try tokens.save(refresh)
         cached = (id, clock().addingTimeInterval(Self.lifetime(json["expiresIn"])))
@@ -39,16 +45,19 @@ public final class DeviceAuth {
         if let cached, cached.expires.timeIntervalSince(clock()) > Self.refreshMargin { return cached.token }
         guard config.isComplete else { throw SyncError.notConfigured }
         guard let refresh = tokens.load() else { throw SyncError.notSignedIn }
+        let current = session
         let json: [String: Any]
         do {
             json = try await post("https://securetoken.googleapis.com/v1/token?key=\(Self.encode(config.apiKey))",
                                   contentType: "application/x-www-form-urlencoded",
                                   body: Data("grant_type=refresh_token&refresh_token=\(Self.encode(refresh))".utf8))
         } catch SyncError.auth(let message) {
+            guard current == session else { throw SyncError.notSignedIn }
             // The refresh token was revoked (password reset, user disabled): sign in again.
             try? tokens.save(nil)
             throw SyncError.auth(message)
         }
+        guard current == session else { throw SyncError.notSignedIn }
         guard let id = json["id_token"] as? String else { throw SyncError.badResponse }
         if let next = json["refresh_token"] as? String, next != refresh { try tokens.save(next) }
         cached = (id, clock().addingTimeInterval(Self.lifetime(json["expires_in"])))
@@ -59,6 +68,7 @@ public final class DeviceAuth {
     public func invalidate() { cached = nil }
 
     public func signOut() throws {
+        session += 1
         cached = nil
         try tokens.save(nil)
     }

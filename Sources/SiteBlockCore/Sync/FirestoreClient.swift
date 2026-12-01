@@ -27,11 +27,24 @@ public struct FirestoreDocument: Equatable, Sendable {
     }
 }
 
+/// Where a page of commands ended: the last document's `createdAt` and id. Commands are ordered by both, so
+/// paging from here never skips or repeats one, even when many share a timestamp.
+public struct CommandCursor: Equatable, Sendable {
+    public let createdAt: Int64
+    public let id: String
+
+    public init(createdAt: Int64, id: String) {
+        self.createdAt = createdAt
+        self.id = id
+    }
+}
+
 /// The two Firestore calls nell sync needs. A protocol so `SyncEngine` tests use a fake.
 @MainActor
 public protocol FirestoreAPI: AnyObject {
     func commit(_ writes: [FirestoreWrite]) async throws
-    func commands(since createdAt: Int64, limit: Int) async throws -> [FirestoreDocument]
+    /// Commands with `createdAt >= since`, ordered by (`createdAt`, id), starting after `after` when given.
+    func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> [FirestoreDocument]
 }
 
 /// Firestore over REST with this Mac's ID token. Reads `block_commands`; writes only its own `devices/mac` subtree
@@ -67,17 +80,25 @@ public final class FirestoreClient: FirestoreAPI {
         _ = try await post(":commit", body)
     }
 
-    public func commands(since createdAt: Int64, limit: Int) async throws -> [FirestoreDocument] {
+    public func commands(since createdAt: Int64, after: CommandCursor?, limit: Int) async throws -> [FirestoreDocument] {
         let filter: [String: Any] = [
             "field": ["fieldPath": "createdAt"], "op": "GREATER_THAN_OR_EQUAL", "value": ["integerValue": String(createdAt)],
         ]
-        let order: [String: Any] = ["field": ["fieldPath": "createdAt"], "direction": "ASCENDING"]
-        let structured: [String: Any] = [
+        let order: [[String: Any]] = [
+            ["field": ["fieldPath": "createdAt"], "direction": "ASCENDING"],
+            ["field": ["fieldPath": "__name__"], "direction": "ASCENDING"],
+        ]
+        var structured: [String: Any] = [
             "from": [["collectionId": "block_commands"]],
             "where": ["fieldFilter": filter],
-            "orderBy": [order],
+            "orderBy": order,
             "limit": limit,
         ]
+        if let after {
+            // before: false = start just after this (createdAt, document) position.
+            structured["startAt"] = ["values": [["integerValue": String(after.createdAt)],
+                                                ["referenceValue": "\(root)/block_commands/\(after.id)"]], "before": false]
+        }
         let query: [String: Any] = ["structuredQuery": structured]
         let data = try await post(":runQuery", query)
         guard let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { throw SyncError.badResponse }

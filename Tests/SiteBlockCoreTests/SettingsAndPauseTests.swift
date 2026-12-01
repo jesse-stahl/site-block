@@ -139,7 +139,7 @@ final class AppModelSettingsAndPauseTests: XCTestCase {
             .appendingPathComponent("siteblock-settings-\(UUID().uuidString)/blocklist.json")
         let hosts = FakeHosts(), apps = FakeAppBlocker(), clock = TestClock(t0)
         let model = AppModel(store: BlockListStore(url: url), hosts: hosts, auth: FakeAuth(),
-                             apps: apps, clock: { clock.now })
+                             apps: apps, clock: { clock.now }, uptime: { clock.now.timeIntervalSinceReferenceDate })
         return (model, hosts, apps, clock)
     }
 

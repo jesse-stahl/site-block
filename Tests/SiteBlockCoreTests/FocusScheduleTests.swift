@@ -11,36 +11,94 @@ final class FocusScheduleTests: XCTestCase {
                         startsAt: t0.addingTimeInterval(start), endsAt: t0.addingTimeInterval(start + length))
     }
 
-    func testAWindowIsActiveFromItsStartUntilItEnds() {
+    func testAWindowStartsAtItsStartAndRunsForItsLength() {
         var s = FocusSchedule()
         XCTAssertTrue(s.add(spec(start: 600), now: t0, uptime: 100, bootSessionID: "b1"))
-        XCTAssertTrue(s.active(now: t0, uptime: 100, bootSessionID: "b1").isEmpty)
-        XCTAssertEqual(s.active(now: t0.addingTimeInterval(600), uptime: 700, bootSessionID: "b1").map(\.id), ["f1"])
-        let window = s.windows[0]
-        XCTAssertEqual(window.uptimeDeadline, 4300)
-        XCTAssertFalse(FocusSchedule.isOver(window, now: t0.addingTimeInterval(4199), uptime: 4299, bootSessionID: "b1"))
-        XCTAssertTrue(FocusSchedule.isOver(window, now: t0.addingTimeInterval(4200), uptime: 4300, bootSessionID: "b1"))
-    }
-
-    func testMovingTheClockForwardDoesNotEndAWindow() {
-        var s = FocusSchedule()
-        s.add(spec(), now: t0, uptime: 100, bootSessionID: "b1")
-        XCTAssertEqual(s.active(now: t0.addingTimeInterval(7200), uptime: 160, bootSessionID: "b1").count, 1)
-        XCTAssertFalse(s.pruneOver(now: t0.addingTimeInterval(7200), uptime: 160, bootSessionID: "b1"))
-    }
-
-    func testAfterARebootTheWallClockDecides() {
-        var s = FocusSchedule()
-        s.add(spec(), now: t0, uptime: 100, bootSessionID: "b1")
-        XCTAssertEqual(s.active(now: t0.addingTimeInterval(1800), uptime: 5, bootSessionID: "b2").count, 1)
-        XCTAssertTrue(s.pruneOver(now: t0.addingTimeInterval(3600), uptime: 5, bootSessionID: "b2"))
+        s.advance(now: t0, uptime: 100, bootSessionID: "b1")
+        XCTAssertTrue(s.active(uptime: 100, bootSessionID: "b1").isEmpty)
+        s.advance(now: t0.addingTimeInterval(600), uptime: 700, bootSessionID: "b1")
+        XCTAssertEqual(s.active(uptime: 700, bootSessionID: "b1").map(\.id), ["f1"])
+        s.advance(now: t0.addingTimeInterval(4199), uptime: 4299, bootSessionID: "b1")
+        XCTAssertEqual(s.windows.count, 1)
+        XCTAssertTrue(s.advance(now: t0.addingTimeInterval(4200), uptime: 4300, bootSessionID: "b1"))
         XCTAssertTrue(s.windows.isEmpty)
     }
 
-    func testAnUnknownBootIDNeverKeepsAWindowPastItsEnd() {
+    func testOnceStartedTheWallClockNoLongerMatters() {
+        var s = FocusSchedule()
+        s.add(spec(), now: t0, uptime: 100, bootSessionID: "b1")
+        s.advance(now: t0, uptime: 100, bootSessionID: "b1")
+        XCTAssertNotNil(s.windows[0].progress, "activation is persisted")
+        // Clock set back to before the start, then far forward: the window stays on.
+        s.advance(now: t0.addingTimeInterval(-3600), uptime: 160, bootSessionID: "b1")
+        XCTAssertEqual(s.active(uptime: 160, bootSessionID: "b1").count, 1)
+        s.advance(now: t0.addingTimeInterval(7200), uptime: 170, bootSessionID: "b1")
+        XCTAssertEqual(s.active(uptime: 170, bootSessionID: "b1").count, 1)
+        // Only protected time ends it.
+        s.advance(now: t0.addingTimeInterval(-99_999), uptime: 3699, bootSessionID: "b1")
+        XCTAssertEqual(s.windows.count, 1)
+        s.advance(now: t0.addingTimeInterval(-99_999), uptime: 3700, bootSessionID: "b1")
+        XCTAssertTrue(s.windows.isEmpty)
+    }
+
+    func testAPendingWindowStartsOnTheMonotonicClockToo() {
+        var s = FocusSchedule()
+        s.add(spec(start: 600), now: t0, uptime: 100, bootSessionID: "b1")
+        s.advance(now: t0.addingTimeInterval(-3600), uptime: 700, bootSessionID: "b1")
+        XCTAssertEqual(s.active(uptime: 700, bootSessionID: "b1").count, 1)
+    }
+
+    func testMovingTheClockForwardBeforeTheStartStartsItEarlyForItsFullLength() {
+        var s = FocusSchedule()
+        s.add(spec(start: 600), now: t0, uptime: 100, bootSessionID: "b1")
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 110, bootSessionID: "b1")
+        XCTAssertEqual(s.active(uptime: 110, bootSessionID: "b1").count, 1)
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 3709, bootSessionID: "b1")
+        XCTAssertEqual(s.windows.count, 1)
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 3710, bootSessionID: "b1")
+        XCTAssertTrue(s.windows.isEmpty)
+    }
+
+    func testARebootResumesFromTheLastCheckpointWithoutCountingDowntime() {
+        var s = FocusSchedule()
+        s.add(spec(), now: t0, uptime: 100, bootSessionID: "b1")
+        s.advance(now: t0, uptime: 100, bootSessionID: "b1")
+        s.advance(now: t0.addingTimeInterval(1000), uptime: 1100, bootSessionID: "b1")
+        XCTAssertEqual(s.windows[0].progress?.checkpoint, 1000)
+        // Clock forward a day, reboot.
+        s.advance(now: t0.addingTimeInterval(86_400), uptime: 5, bootSessionID: "b2")
+        XCTAssertEqual(s.active(uptime: 5, bootSessionID: "b2").count, 1)
+        XCTAssertEqual(FocusSchedule.remaining(s.windows[0], uptime: 5, bootSessionID: "b2"), 2600)
+        s.advance(now: t0.addingTimeInterval(86_400), uptime: 2604, bootSessionID: "b2")
+        XCTAssertEqual(s.windows.count, 1)
+        s.advance(now: t0.addingTimeInterval(86_400), uptime: 2605, bootSessionID: "b2")
+        XCTAssertTrue(s.windows.isEmpty)
+    }
+
+    func testUptimeGoingBackwardsCountsAsARebootEvenWithoutABootID() {
         var s = FocusSchedule()
         s.add(spec(), now: t0, uptime: 100, bootSessionID: "")
-        XCTAssertTrue(s.pruneOver(now: t0.addingTimeInterval(3600), uptime: 200, bootSessionID: ""))
+        s.advance(now: t0, uptime: 100, bootSessionID: "")
+        s.advance(now: t0.addingTimeInterval(1000), uptime: 1100, bootSessionID: "")
+        s.advance(now: t0.addingTimeInterval(99_999), uptime: 5, bootSessionID: "")
+        XCTAssertEqual(s.active(uptime: 5, bootSessionID: "").count, 1)
+        XCTAssertEqual(FocusSchedule.remaining(s.windows[0], uptime: 5, bootSessionID: ""), 2600)
+    }
+
+    func testAfterARebootAWindowThatNeverStartedRunsOnlyToItsPlannedEnd() {
+        var over = FocusSchedule()
+        over.add(spec(start: 600), now: t0, uptime: 100, bootSessionID: "b1")
+        XCTAssertTrue(over.advance(now: t0.addingTimeInterval(5000), uptime: 5, bootSessionID: "b2"))
+        XCTAssertTrue(over.windows.isEmpty, "the Mac was off for the whole window")
+
+        var late = FocusSchedule()
+        late.add(spec(start: 600), now: t0, uptime: 100, bootSessionID: "b1")
+        late.advance(now: t0.addingTimeInterval(2400), uptime: 5, bootSessionID: "b2")
+        XCTAssertEqual(late.active(uptime: 5, bootSessionID: "b2").count, 1)
+        late.advance(now: t0.addingTimeInterval(2400), uptime: 1804, bootSessionID: "b2")
+        XCTAssertEqual(late.windows.count, 1)
+        late.advance(now: t0.addingTimeInterval(2400), uptime: 1805, bootSessionID: "b2")
+        XCTAssertTrue(late.windows.isEmpty)
     }
 
     func testRefusesDuplicatesFinishedAndOverlongWindowsAndCapsTheList() {
@@ -73,6 +131,7 @@ final class FocusScheduleTests: XCTestCase {
         XCTAssertEqual(try store.load(), FocusSchedule())
         var s = FocusSchedule()
         s.add(spec(), now: t0, uptime: 0, bootSessionID: "b1")
+        s.advance(now: t0.addingTimeInterval(60), uptime: 60, bootSessionID: "b1")
         try store.save(s)
         XCTAssertEqual(try store.load(), s)
     }

@@ -15,7 +15,7 @@ extension AppModel: StrengthenOnlyTarget {
     }
 
     public func remoteAddApp(_ bundleID: String) async -> Bool {
-        guard AppIdentifier.isValid(bundleID), AppBlockPolicy.isBlockable(bundleID) else { return false }
+        guard AppIdentifier.isValid(bundleID), isRemoteBlockable(bundleID) else { return false }
         if let app = blockList.app(for: bundleID) {
             if blockList.isAppPaused(app.bundleID) { await resumeApp(app.bundleID) }
             return true
@@ -31,6 +31,13 @@ extension AppModel: StrengthenOnlyTarget {
     }
 
     public func remoteAddFocusWindow(_ spec: FocusWindowSpec) async -> Bool {
-        await addFocusWindow(spec)
+        // A window naming a system app is refused whole, so nell sees it acknowledged as ignored.
+        guard spec.targets.allSatisfy({ $0.kind != .app || isRemoteBlockable($0.value) }) else { return false }
+        return await addFocusWindow(spec)
+    }
+
+    /// Never a system app: no `com.apple.*` id, nothing installed under `/System`.
+    func isRemoteBlockable(_ bundleID: String) -> Bool {
+        AppBlockPolicy.isRemoteBlockable(bundleID, locations: locateApp(bundleID))
     }
 }

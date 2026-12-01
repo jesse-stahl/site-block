@@ -34,7 +34,7 @@ final class FirestoreClientTests: XCTestCase {
         let http = FakeTransport()
         http.replies = [(200, #"[{"readTime":"2026-12-01T00:00:00Z"},{"document":{"name":"projects/nell-abc/databases/(default)/documents/block_commands/c9","fields":{"type":{"stringValue":"blocking_on"},"createdAt":{"integerValue":"5000"}}}}]"#)]
         let client = FirestoreClient(projectID: "nell-abc", transport: http, token: { "id1" })
-        let docs = try await client.commands(since: 4000, limit: 200)
+        let docs = try await client.commands(since: 4000, after: nil, limit: 200)
         XCTAssertEqual(docs, [FirestoreDocument(id: "c9", fields: ["type": .string("blocking_on"), "createdAt": .integer(5000)])])
         XCTAssertEqual(http.requests[0].url?.absoluteString,
                        "https://firestore.googleapis.com/v1/projects/nell-abc/databases/(default)/documents:runQuery")
@@ -57,5 +57,20 @@ final class FirestoreClientTests: XCTestCase {
             XCTAssertEqual(error as? SyncError, .http(401, "UNAUTHENTICATED"))
         }
         XCTAssertTrue(cleared)
+    }
+
+    func testCommandsPageAfterAStableCursor() async throws {
+        let http = FakeTransport()
+        http.replies = [(200, "[]")]
+        let client = FirestoreClient(projectID: "nell-abc", transport: http, token: { "id1" })
+        _ = try await client.commands(since: 4000, after: CommandCursor(createdAt: 5000, id: "c9"), limit: 200)
+        let query = http.body(0)["structuredQuery"] as? [String: Any]
+        let order = (query?["orderBy"] as? [[String: Any]])?.compactMap { ($0["field"] as? [String: String])?["fieldPath"] }
+        XCTAssertEqual(order, ["createdAt", "__name__"])
+        let start = query?["startAt"] as? [String: Any]
+        XCTAssertEqual(start?["before"] as? Bool, false)
+        let values = start?["values"] as? [[String: String]]
+        XCTAssertEqual(values?.first, ["integerValue": "5000"])
+        XCTAssertEqual(values?.last, ["referenceValue": "projects/nell-abc/databases/(default)/documents/block_commands/c9"])
     }
 }

@@ -86,6 +86,7 @@ public enum CommandParser {
 
         switch fields["type"]?.stringValue {
         case "add_block":
+            if let map = fields["target"]?.mapValue, namesSystemApp(map) { return ignore("system apps can't be blocked remotely") }
             guard let map = fields["target"]?.mapValue, let target = target(map) else { return ignore("bad target") }
             return decided(.apply(.addBlock(target)))
         case "blocking_on":
@@ -100,6 +101,7 @@ public enum CommandParser {
             guard endsAt > now else { return ignore("already over") }
             let raw = fields["targets"]?.arrayValue ?? []
             guard raw.count <= maxFocusTargets else { return ignore("too many targets") }
+            if raw.contains(where: { $0.mapValue.map(namesSystemApp) ?? false }) { return ignore("a focus window can't name a system app") }
             let targets = raw.compactMap { $0.mapValue.flatMap(target) }
             guard !targets.isEmpty else { return ignore("no valid targets") }
             guard let template = fields["approvedProposalId"]?.stringValue, !template.isEmpty else { return ignore("no approved template") }
@@ -109,16 +111,22 @@ public enum CommandParser {
         }
     }
 
-    /// A target this Mac can enforce: a canonical domain, or a valid, blockable bundle id.
+    /// A target this Mac can enforce: a canonical domain, or a valid bundle id that isn't a system app.
     public static func target(_ map: [String: FirestoreValue]) -> BlockTarget? {
         guard let value = map["value"]?.stringValue else { return nil }
         switch map["kind"]?.stringValue {
         case "domain":
             return Domain.normalize(value) == value ? BlockTarget(kind: .domain, value: value) : nil
         case "app":
-            return AppIdentifier.isValid(value) && AppBlockPolicy.isBlockable(value) ? BlockTarget(kind: .app, value: value) : nil
+            return AppIdentifier.isValid(value) && AppBlockPolicy.isRemoteBlockable(value) ? BlockTarget(kind: .app, value: value) : nil
         default:
             return nil
         }
+    }
+
+    /// An app target naming a system app (`com.apple.*` or never-blockable): the whole command is ignored.
+    static func namesSystemApp(_ map: [String: FirestoreValue]) -> Bool {
+        guard map["kind"]?.stringValue == "app", let value = map["value"]?.stringValue else { return false }
+        return !AppBlockPolicy.isRemoteBlockable(value)
     }
 }

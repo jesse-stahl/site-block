@@ -72,6 +72,30 @@ final class RemoteCommandTests: XCTestCase {
         guard case .ignore = focus(to: start.addingTimeInterval(3600), targets: [target("domain", "nope")]) else { return XCTFail("targets") }
     }
 
+    func testRemoteTargetsRefuseSystemApps() {
+        for id in ["com.apple.LocalAuthentication.UIAgent", "com.apple.SecurityAgent", "com.apple.authorizationhost",
+                   "com.apple.Safari", "COM.APPLE.Notes"] {
+            let decision = CommandParser.parse(id: "c1", fields: command("add_block", extra: ["target": target("app", id)]), now: now).decision
+            guard case .ignore = decision else { return XCTFail("\(id) was not ignored") }
+        }
+        let start = now.addingTimeInterval(600)
+        let focus = CommandParser.parse(id: "f1", fields: command("focus_window", extra: [
+            "startsAt": ms(start), "endsAt": ms(start.addingTimeInterval(3600)), "approvedProposalId": .string("prop001"),
+            "targets": .array([target("domain", "x.com"), target("app", "com.apple.LocalAuthentication.UIAgent")]),
+        ]), now: now).decision
+        guard case .ignore = focus else { return XCTFail("a focus window naming a system app was not ignored") }
+    }
+
+    func testSystemAppsAreRemoteBlockableOnlyOutsideSystem() {
+        XCTAssertFalse(AppBlockPolicy.isRemoteBlockable("com.apple.Safari"))
+        XCTAssertFalse(AppBlockPolicy.isRemoteBlockable("org.example.Tool",
+                                                         locations: [URL(fileURLWithPath: "/System/Applications/Tool.app")]))
+        XCTAssertTrue(AppBlockPolicy.isRemoteBlockable("com.hnc.Discord",
+                                                        locations: [URL(fileURLWithPath: "/Applications/Discord.app")]))
+        XCTAssertTrue(AppBlockPolicy.isRemoteBlockable("com.hnc.Discord",
+                                                        locations: [URL(fileURLWithPath: "/System/Volumes/Data/Applications/Discord.app")]))
+    }
+
     func testAppIdentifiers() {
         XCTAssertTrue(AppIdentifier.isValid("com.hnc.Discord"))
         XCTAssertFalse(AppIdentifier.isValid("Discord"))

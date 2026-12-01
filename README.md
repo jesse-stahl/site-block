@@ -31,9 +31,13 @@ SiteBlock can sync with nell through nell's Firestore. It is off until you sign 
 
 **What is sent:** app bundle ids and website hosts with seconds of use per UTC hour, and a heartbeat with the app version. Nothing else. Hosts are reduced to the bare domain on the Mac; URLs, titles and paths are never stored. "Count time per website" turns the browser part off.
 
-**What nell can do:** add a site or an app to the block list, turn blocking on, and run a focus window that Jesse approved once and that ends by itself.
+**Only while signed in:** usage is counted and stored only while you are signed in to nell sync. Signing in starts from zero, so nothing from before it is ever sent. Signing out (or a sign-in Firebase revokes) deletes all stored usage that wasn't sent. Browsers are asked for their front tab off the main thread, with a 2-second limit.
+
+**What nell can do:** add a site or an app to the block list, turn blocking on, and run a focus window that Jesse approved once and that ends by itself. nell can never block a system app (any `com.apple.*` app or anything installed under `/System`); such commands are acknowledged as ignored. The password and Touch ID prompts can't be blocked at all.
 
 **What nell can't do:** remove a block, pause, turn blocking off, or end a focus window early. Those keep the wait, the confirm window and the password.
+
+**Focus windows and the clock:** once a window starts, it runs for its length in protected time, measured with a monotonic clock that keeps counting while the Mac sleeps. Changing the Mac's clock can't end or pause it. Progress is saved every 5 seconds; after a restart the window picks up where it was, and the time the Mac was off doesn't count, so it may end a little later than planned (the menu shows the planned end and how much later). A window that never started because the Mac was off until after its planned end is dropped. The wait and confirm window for unblocking also run on the monotonic clock.
 
 **Where things are stored:** `sync.json`, `sync-state.json`, `usage.json` and `focus.json` in `~/Library/Application Support/SiteBlock/`. The refresh token lives in the Keychain (`today.siteblock.sync`). The device password is typed once and never stored.
 

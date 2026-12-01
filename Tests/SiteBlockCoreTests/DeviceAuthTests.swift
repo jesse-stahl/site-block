@@ -82,4 +82,48 @@ final class DeviceAuthTests: XCTestCase {
         XCTAssertFalse(SyncConfig(projectID: "Bad Project", apiKey: "AIzaTESTKEY123").isComplete)
         XCTAssertTrue(config.isComplete)
     }
+
+    func testARefreshThatAnswersAfterSignOutIsDropped() async throws {
+        let http = SuspendedTransport()
+        let tokens = MemoryTokenStore("r1")
+        let auth = DeviceAuth(config: config, transport: http, tokens: tokens)
+        let pending = Task { try await auth.idToken() }
+        try await http.waitForRequest()
+        try auth.signOut()
+        http.answer(200, #"{"id_token":"id2","refresh_token":"r2","expires_in":"3600"}"#)
+        do {
+            _ = try await pending.value
+            XCTFail("a refresh from before the sign-out returned a token")
+        } catch {
+            XCTAssertEqual(error as? SyncError, .notSignedIn)
+        }
+        XCTAssertNil(tokens.token, "the old session's refresh token was saved after sign-out")
+        XCTAssertFalse(auth.isSignedIn)
+        do {
+            _ = try await auth.idToken()
+            XCTFail("an ID token was cached for the old session")
+        } catch {
+            XCTAssertEqual(error as? SyncError, .notSignedIn)
+        }
+    }
+
+    func testAStaleRevokedRefreshDoesNotSignOutTheNextSession() async throws {
+        let http = SuspendedTransport()
+        let tokens = MemoryTokenStore("r1")
+        let auth = DeviceAuth(config: config, transport: http, tokens: tokens)
+        let pending = Task { try await auth.idToken() }
+        try await http.waitForRequest()
+        try auth.signOut()
+        tokens.token = "r9" // the next session's sign-in
+        http.answer(400, #"{"error":{"code":400,"message":"TOKEN_EXPIRED"}}"#)
+        _ = try? await pending.value
+        XCTAssertEqual(tokens.token, "r9")
+    }
+
+    func testSignOutBumpsTheSession() throws {
+        let auth = DeviceAuth(config: config, transport: FakeTransport(), tokens: MemoryTokenStore("r1"))
+        let before = auth.session
+        try auth.signOut()
+        XCTAssertNotEqual(auth.session, before)
+    }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import SiteBlockCore
 
@@ -26,7 +27,8 @@ struct SiteBlockApp: App {
             statsProvider: helper,
             notifier: BlockNotificationBanner(),
             focusStore: FocusScheduleStore(url: FocusScheduleStore.defaultURL()),
-            bootSessionID: BootSession.id()
+            bootSessionID: BootSession.id(),
+            locateApp: { NSWorkspace.shared.urlsForApplications(withBundleIdentifier: $0) }
         )
         _model = StateObject(wrappedValue: model)
         let meter = UsageMeter(store: JSONFileStore(url: UsageMeter.defaultURL(), empty: { UsageLedger() }))
