@@ -6,10 +6,13 @@ import SiteBlockCore
 /// Lives in the menu bar (no dock icon when `LSUIElement` is set in the app's Info.plist). On
 /// launch it registers the privileged helper (one-time admin approval), enables launch-at-login,
 /// and reconciles the live system block to the saved state so blocking survives restarts.
+/// With nell sync signed in, it also uploads hourly app and website totals and applies nell's
+/// strengthen-only commands every 5 minutes.
 @main
 struct SiteBlockApp: App {
 
     @StateObject private var model: AppModel
+    @StateObject private var sync: SyncController
     private let helper: HelperClient
 
     init() {
@@ -21,23 +24,35 @@ struct SiteBlockApp: App {
             auth: PasswordAuth(),
             apps: helper,
             statsProvider: helper,
-            notifier: BlockNotificationBanner()
+            notifier: BlockNotificationBanner(),
+            focusStore: FocusScheduleStore(url: FocusScheduleStore.defaultURL()),
+            bootSessionID: BootSession.id()
         )
         _model = StateObject(wrappedValue: model)
+        let meter = UsageMeter(store: JSONFileStore(url: UsageMeter.defaultURL(), empty: { UsageLedger() }))
+        let sync = SyncController(model: model, meter: meter)
+        _sync = StateObject(wrappedValue: sync)
+        let sampler = ActivitySampler(meter: meter, trackSites: { sync.trackSites })
 
         // Startup: register the helper, enable launch-at-login, and enforce the saved block.
         Task { @MainActor in
             try? helper.registerHelperIfNeeded()
             LaunchAtLogin.setEnabled(true)
             await model.reconcileOnLaunch()
+            await sync.syncNow(forceUsage: true)
 
-            // Poll the helper: block tallies for live counts/notifications, and re-verification
-            // of the hosts region so enforcement drift (an outside edit stripping the block) is
-            // detected and self-healed instead of the UI claiming "active" forever. 5s keeps the
-            // notification timely without meaningful cost (tiny local XPC round-trips).
+            // Every 5 s: block tallies, enforcement re-verification (self-heal drift), focus windows
+            // starting or ending on time, and a usage sample. Every minute the meter is saved; every
+            // 5 minutes nell sync runs (usage itself goes up every 15 minutes).
+            var ticks = 0
             while !Task.isCancelled {
                 await model.refreshStats()
                 await model.verifyEnforcement()
+                await model.refreshFocus()
+                sampler.sample(seconds: 5)
+                ticks += 1
+                if ticks % 12 == 0 { try? meter.save() }
+                if ticks % 60 == 0 { await sync.syncNow() }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
@@ -45,7 +60,7 @@ struct SiteBlockApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarView(model: model)
+            MenuBarView(model: model, sync: sync)
         } label: {
             // Reflect real enforcement: a warning badge when blocking is intended but not actually
             // active (helper unapproved), so the menu bar never shows a false "locked" state.

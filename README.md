@@ -25,6 +25,20 @@ browser's own security warning (a documented limitation — see below).
 | `SiteBlock` | The SwiftUI `MenuBarExtra` app: menu bar UI + the real system adapters (XPC helper client, `LocalAuthentication`, `SMAppService` launch-at-login). |
 | `SiteBlockHelper` | The privileged `launchd` daemon (registered once via `SMAppService`) that performs the `/etc/hosts` edits and serves the blocked page on port 80. |
 
+## nell sync (optional)
+
+SiteBlock can sync with nell through nell's Firestore. It is off until you sign in.
+
+**What is sent:** app bundle ids and website hosts with seconds of use per UTC hour, and a heartbeat with the app version. Nothing else. Hosts are reduced to the bare domain on the Mac; URLs, titles and paths are never stored. "Count time per website" turns the browser part off.
+
+**What nell can do:** add a site or an app to the block list, turn blocking on, and run a focus window that Jesse approved once and that ends by itself.
+
+**What nell can't do:** remove a block, pause, turn blocking off, or end a focus window early. Those keep the wait, the confirm window and the password.
+
+**Where things are stored:** `sync.json`, `sync-state.json`, `usage.json` and `focus.json` in `~/Library/Application Support/SiteBlock/`. The refresh token lives in the Keychain (`today.siteblock.sync`). The device password is typed once and never stored.
+
+**Sign in:** open the menu bar, then "nell sync". Enter the Firebase project id and Web API key, press Save, enter the device password printed by `scripts/firebase-claims.ts device <project> mac` in the nell repo, then press Sign in. Sign out removes the Keychain item.
+
 ## Build & run
 
 Requires macOS 13+ and Xcode 15+ (developed on Xcode 26).
@@ -53,6 +67,6 @@ walkthrough is in [`docs/MANUAL_VERIFICATION.md`](docs/MANUAL_VERIFICATION.md).
 
 ## Scope
 
-v1 is a single-Mac focus tool. Out of scope: iPhone/Windows, scheduling, Pomodoro sessions,
+v1 is a single-Mac focus tool. Out of scope: iPhone/Windows, scheduling (except focus windows from nell), Pomodoro sessions,
 preset category lists, text-file import, remember-password-for-session, and signed/App-Store
 distribution.

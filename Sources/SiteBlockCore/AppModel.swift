@@ -67,13 +67,15 @@ public final class AppModel: ObservableObject {
         case removeDomain(String)
         /// Remove an app, identified by bundle identifier.
         case removeApp(String)
+        /// End a focus window from nell before its end (by window id).
+        case endFocus(String)
     }
 
     /// How enforcement in the *system* stands relative to the user's intent.
     public enum BlockingStatus: Equatable {
-        /// Blocking is intentionally off.
+        /// Nothing is enforced: blocking is off and no focus window is active.
         case off
-        /// Blocking is on AND verified to be enforced in `/etc/hosts` right now.
+        /// Blocking is on (or a focus window is active) AND verified to be enforced right now.
         case active
         /// Blocking is on (intent) but the system write has NOT landed — nothing is actually
         /// blocked (typically the privileged helper isn't approved). The UI must surface this.
@@ -91,6 +93,10 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var blockStats = BlockStats()
     /// The last observed time, refreshed on every `tick()` — used by the display helpers.
     @Published public private(set) var now: Date
+    /// Focus windows from nell (see `FocusSchedule`). Each blocks its targets until it ends by itself.
+    @Published public private(set) var focus: FocusSchedule
+    /// Ids of the windows blocking right now, as last enforced.
+    @Published public private(set) var activeFocusIDs: Set<String> = []
 
     private let store: BlockListStore
     private let hosts: HostsApplying
@@ -107,6 +113,11 @@ public final class AppModel: ObservableObject {
     /// Minimum gap between notifications for the same domain — a blocked page reload spree
     /// shouldn't buzz the user every few seconds.
     private let notificationInterval: TimeInterval
+    private let focusStore: FocusScheduleStore?
+    /// Seconds since boot, so moving the wall clock forward can't end a focus window early.
+    private let uptime: () -> TimeInterval
+    /// `kern.bootsessionuuid` (empty if unknown): the uptime deadline only holds within the boot that set it.
+    private let bootSessionID: String
 
     public init(store: BlockListStore,
                 hosts: HostsApplying,
@@ -115,7 +126,10 @@ public final class AppModel: ObservableObject {
                 statsProvider: BlockStatsProviding? = nil,
                 notifier: BlockNotifying? = nil,
                 notificationInterval: TimeInterval = 60,
-                clock: @escaping () -> Date = { Date() }) {
+                clock: @escaping () -> Date = { Date() },
+                focusStore: FocusScheduleStore? = nil,
+                uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                bootSessionID: String = "") {
         self.store = store
         self.hosts = hosts
         self.auth = auth
@@ -124,6 +138,10 @@ public final class AppModel: ObservableObject {
         self.notifier = notifier
         self.notificationInterval = notificationInterval
         self.clock = clock
+        self.focusStore = focusStore
+        self.uptime = uptime
+        self.bootSessionID = bootSessionID
+        self.focus = (try? focusStore?.load()) ?? FocusSchedule()
         self.now = clock()
         let loaded = (try? store.load()) ?? BlockList()
         self.blockList = loaded
@@ -142,14 +160,15 @@ public final class AppModel: ObservableObject {
     public var canPause: Bool { !blockList.isBlocking }
 
     /// …and the gate lengths also not while a weaken action is mid-countdown, so a running timer
-    /// is never shortened (or silently restarted) underneath the user.
-    public var canChangeSettings: Bool { !blockList.isBlocking && pending == nil }
+    /// is never shortened (or silently restarted) underneath the user. Nor while a focus window is
+    /// active: the gate is what guards ending it early, so it can't be shortened while it's live.
+    public var canChangeSettings: Bool { !isEnforcing && pending == nil }
 
     /// The truthful blocking state for the UI: distinguishes "on and actually enforced" from
     /// "on but not enforced" (helper unapproved / write failed) so the app can never claim it's
     /// blocking when it isn't.
     public var blockingStatus: BlockingStatus {
-        guard blockList.isBlocking else { return .off }
+        guard isEnforcing else { return .off }
         return systemBlockVerified ? .active : .notEnforced
     }
 
@@ -157,8 +176,7 @@ public final class AppModel: ObservableObject {
     /// user approves the helper — deliberately does not touch the friction timer or any pending
     /// weaken action.
     public func retryEnforcement() async {
-        if blockList.isBlocking { await pushToSystem() }
-        else { await removeFromSystem() }
+        await enforceIntent()
     }
 
     /// Re-check that the system still enforces the current intent, and self-heal if it doesn't.
@@ -167,7 +185,7 @@ public final class AppModel: ObservableObject {
     /// keep claiming `.active`. Re-applying is a *strengthen* action, so healing is ungated —
     /// only weakening goes through the friction gate. No-op while blocking is off.
     public func verifyEnforcement() async {
-        guard blockList.isBlocking else {
+        guard isEnforcing else {
             // Off is an intent too: a turn-off whose system removal partly failed (helper busy,
             // XPC drop) must not leave root killing the user's apps behind an "off" padlock.
             // Only the halves still live are touched, and this path is a weaken the user already
@@ -194,14 +212,14 @@ public final class AppModel: ObservableObject {
     /// True if the live managed hosts region is exactly ours (unreachable helper → false).
     private func hostsVerified() async -> Bool {
         guard let live = try? await hosts.currentManagedHosts() else { return false }
-        return Set(live) == Set(blockList.allBlockedHosts())
+        return Set(live) == Set(effectiveHosts())
     }
 
     /// True if the helper's live app set is exactly ours (or app blocking isn't wired up).
     private func appsVerified() async -> Bool {
         guard let appBlocker else { return true }
         guard let live = try? await appBlocker.currentBlockedApps() else { return false }
-        return Set(live) == Set(blockList.blockedBundleIDs())
+        return Set(live) == Set(effectiveBundleIDs())
     }
 
     private func hostsStillLive() async -> Bool {
@@ -377,6 +395,7 @@ public final class AppModel: ObservableObject {
         case .turnOff: reason = "turn off blocking"
         case .removeDomain(let d): reason = "remove \(d) from your block list"
         case .removeApp(let id): reason = "remove \(blockList.appName(for: id) ?? id) from your block list"
+        case .endFocus: reason = "end a focus window early"
         }
         guard await auth.authenticate(reason: reason) else {
             status = "Authentication cancelled."
@@ -405,7 +424,8 @@ public final class AppModel: ObservableObject {
         case .turnOff:
             blockList.isBlocking = false
             persist()
-            await removeFromSystem()
+            // A focus window from nell keeps its own targets blocked until it ends.
+            await enforceIntent()
         case .removeDomain(let domain):
             blockList.remove(domain)
             let saveError = persist()
@@ -416,10 +436,93 @@ public final class AppModel: ObservableObject {
             let saveError = persist()
             if blockList.isBlocking { await pushToSystem(hosts: false) }
             surface(saveError)
+        case .endFocus(let id):
+            focus.endEarly(id)
+            let saveError = persistFocus()
+            await refreshFocus(force: true)
+            surface(saveError)
         }
         friction.reset()
         self.pending = nil
         return true
+    }
+
+    // MARK: - Focus windows (from nell; strengthen-only, end by themselves)
+
+    /// Windows blocking right now.
+    public var activeFocusWindows: [FocusWindow] {
+        focus.active(now: clock(), uptime: uptime(), bootSessionID: bootSessionID)
+    }
+
+    /// Something is enforced: the block list, a focus window, or both.
+    public var isEnforcing: Bool { blockList.isBlocking || !activeFocusWindows.isEmpty }
+
+    /// Accepts a focus window from nell. A strengthen action: instant. Returns true if it is scheduled
+    /// (including when it already was).
+    @discardableResult
+    public func addFocusWindow(_ spec: FocusWindowSpec) async -> Bool {
+        guard focus.add(spec, now: clock(), uptime: uptime(), bootSessionID: bootSessionID) else {
+            return focus.windows.contains { $0.id == spec.id }
+        }
+        let saveError = persistFocus()
+        await refreshFocus(force: true)
+        surface(saveError)
+        return true
+    }
+
+    /// Starts and ends windows on time: drops windows that are over and re-enforces when the active set changed.
+    /// Called by the app's 5-second loop.
+    public func refreshFocus(force: Bool = false) async {
+        if focus.pruneOver(now: clock(), uptime: uptime(), bootSessionID: bootSessionID) { persistFocus() }
+        let ids = Set(activeFocusWindows.map(\.id))
+        guard force || ids != activeFocusIDs else { return }
+        activeFocusIDs = ids
+        await enforceIntent()
+    }
+
+    /// Begin ending a focus window early. A weaken action: the same wait, confirm window and password.
+    public func requestEndFocus(_ id: String) {
+        guard focus.windows.contains(where: { $0.id == id }), pending == nil else { return }
+        pending = .endFocus(id)
+        friction.request(now: clock())
+    }
+
+    /// The hosts to enforce: the list's (when blocking is on) plus every active window's domains.
+    func effectiveHosts() -> [String] {
+        var result = blockList.isBlocking ? blockList.allBlockedHosts() : []
+        var seen = Set(result)
+        for domain in FocusSchedule.domains(in: activeFocusWindows) {
+            for host in Domain.expand(domain) where seen.insert(host).inserted { result.append(host) }
+        }
+        return result
+    }
+
+    /// The apps to enforce: the list's (when blocking is on) plus every active window's blockable apps.
+    func effectiveBundleIDs() -> [String] {
+        var result = blockList.isBlocking ? blockList.blockedBundleIDs() : []
+        var seen = Set(result.map { $0.lowercased() })
+        for id in FocusSchedule.bundleIDs(in: activeFocusWindows) where AppBlockPolicy.isBlockable(id) && seen.insert(id.lowercased()).inserted {
+            result.append(id)
+        }
+        return result
+    }
+
+    /// Push the effective set, or clear the system when nothing is enforced.
+    private func enforceIntent() async {
+        if isEnforcing { await pushToSystem() } else { await removeFromSystem() }
+    }
+
+    @discardableResult
+    private func persistFocus() -> String? {
+        guard let focusStore else { return nil }
+        do {
+            try focusStore.save(focus)
+            return nil
+        } catch {
+            let message = "Couldn't save focus windows: \(error.localizedDescription)"
+            status = message
+            return message
+        }
     }
 
     // MARK: - Block statistics
@@ -499,11 +602,9 @@ public final class AppModel: ObservableObject {
     public func reconcileOnLaunch() async {
         friction.reset()
         pending = nil
-        if blockList.isBlocking {
-            await pushToSystem()
-        } else {
-            await removeFromSystem()
-        }
+        if focus.pruneOver(now: clock(), uptime: uptime(), bootSessionID: bootSessionID) { persistFocus() }
+        activeFocusIDs = Set(activeFocusWindows.map(\.id))
+        await enforceIntent()
     }
 
     // MARK: - Display helpers
@@ -545,11 +646,11 @@ public final class AppModel: ObservableObject {
     private func pushToSystem(hosts pushHosts: Bool = true, apps pushApps: Bool = true) async {
         var failure: String?
         if pushHosts {
-            do { try await hosts.apply(blockList.allBlockedHosts()) }
+            do { try await hosts.apply(effectiveHosts()) }
             catch { failure = error.localizedDescription }
         }
         if pushApps, let appBlocker {
-            do { try await appBlocker.applyBlockedApps(blockList.blockedBundleIDs()) }
+            do { try await appBlocker.applyBlockedApps(effectiveBundleIDs()) }
             catch { failure = failure ?? error.localizedDescription }
         }
         if let failure {

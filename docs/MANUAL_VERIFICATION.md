@@ -178,3 +178,15 @@ it can only be verified on a real Mac with the helper approved.
 8. **Turn off blocking** (gated) → after confirming, both Discord and Steam launch normally and
    `blockedapps.json` contains `[]`.
 9. Sanity: SiteBlock itself and Finder never appear in the **Add app…** menu.
+
+## 10. nell sync
+
+1. Menu bar → **nell sync** → enter project id and Web API key, **Save**, enter the device password, **Sign in**. Status shows "Last synced".
+2. Browse a site in Safari and in Chrome and approve each Automation prompt. After 15 minutes check in the Firebase console that `devices/mac/usage/<hour>` holds only `hour`, `apps`, `domains` and `submittedAt`, and that the domains are bare hosts.
+3. Have nell block a domain. It appears in the list within 5 minutes and `devices/mac/acks/<id>` shows `applied`.
+4. With blocking off, start a 15-minute focus window from nell. The sites are blocked, then unblocked by themselves at the end.
+5. During a window, try **End early…**. The full wait, confirm window and password all apply.
+6. During a window, move the Mac's clock forward 2 hours. The window stays on.
+7. Delete a command in the console. Nothing on the Mac changes.
+8. Settings are locked while a focus window is active; the menu bar hint says so.
+9. **Sign out**. Confirm the Keychain item `today.siteblock.sync` is gone.
