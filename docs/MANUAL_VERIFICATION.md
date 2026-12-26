@@ -178,3 +178,22 @@ it can only be verified on a real Mac with the helper approved.
 8. **Turn off blocking** (gated) → after confirming, both Discord and Steam launch normally and
    `blockedapps.json` contains `[]`.
 9. Sanity: SiteBlock itself and Finder never appear in the **Add app…** menu.
+
+## 10. nell sync
+
+1. Menu bar → **nell sync** → enter project id and Web API key, **Save**, enter the device password, **Sign in**. Status shows "Last synced".
+2. Browse a site in Safari and in Chrome and approve each Automation prompt. After 15 minutes check in the Firebase console that `devices/mac/usage/<hour>` holds only `hour`, `apps`, `domains` and `submittedAt`, and that the domains are bare hosts.
+3. Have nell block a domain. It appears in the list within 5 minutes and `devices/mac/acks/<id>` shows `applied`.
+4. With blocking off, start a 15-minute focus window from nell. The sites are blocked, then unblocked by themselves at the end.
+5. During a window, try **End early…**. The full wait, confirm window and password all apply.
+6. During a window, move the Mac's clock forward 2 hours, then back 3 hours. The window stays on, settings stay locked, and no password prompt appears.
+   - Start a 30-minute window, then sleep the Mac for 40 minutes. On wake the window is over within 5 seconds.
+   - Start a 30-minute window, wait 5 minutes, move the clock forward 2 hours and restart. After login the window is still on and ends about 25 minutes of uptime later; the menu shows "+N min for time the Mac was off".
+   - With blocking on, start **Turn off**, then move the clock forward 10 minutes. The wait still has about 5 minutes left.
+7. Delete a command in the console. Nothing on the Mac changes.
+8. Settings are locked while a focus window is active; the menu bar hint says so.
+9. **Sign out**. Confirm the Keychain item `today.siteblock.sync` is gone and `usage.json` holds no hours. Use the Mac for a few minutes: `usage.json` stays empty until you sign in again.
+10. Have nell send `add_block` for `com.apple.Safari`. It is acknowledged `ignored` and Safari keeps working.
+11. Have nell send `add_block` for `firestore.googleapis.com`. It is acknowledged `ignored`, `/etc/hosts` doesn't list it, and the next sync still works.
+12. Set the Mac's clock 2 hours ahead, then have nell start a 30-minute focus window starting now. It stays on for about 30 minutes, not less. Set the clock back.
+13. End a focus window early, then quit SiteBlock, delete `sync-state.json` and start it again. After the next sync the window doesn't come back, and a domain removed through the gate isn't re-added.

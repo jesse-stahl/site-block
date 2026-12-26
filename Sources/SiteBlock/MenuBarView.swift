@@ -8,8 +8,10 @@ import SiteBlockCore
 struct MenuBarView: View {
 
     @ObservedObject var model: AppModel
+    @ObservedObject var sync: SyncController
     @State private var newDomain: String = ""
     @State private var showSettings = false
+    @State private var showSync = false
     @AppStorage("popoverWidth") private var width: Double = 340
     @AppStorage("popoverHeight") private var height: Double = 560
     @State private var installedApps: [InstalledApp] = []
@@ -26,6 +28,7 @@ struct MenuBarView: View {
                 notEnforcedBanner
             }
             masterToggle
+            focusSection
             addField
             // The lists take whatever height the user gives the window.
             ScrollView {
@@ -36,6 +39,7 @@ struct MenuBarView: View {
             }
             .frame(maxHeight: .infinity, alignment: .top)
             settingsSection
+            syncSection
             if let status = model.status {
                 Text(status).font(.caption).foregroundStyle(.secondary)
             }
@@ -87,7 +91,7 @@ struct MenuBarView: View {
 
     private var statusLabel: String {
         switch model.blockingStatus {
-        case .active: return "Blocking on"
+        case .active: return model.isBlocking ? "Blocking on" : "Focus window on"
         case .notEnforced: return "Not active"
         case .off: return "Blocking off"
         }
@@ -331,7 +335,66 @@ struct MenuBarView: View {
         }
     }
 
-    /// The gate lengths. Editable only while blocking is off and nothing is pending; the steppers'
+    /// Focus windows from nell: what they block and until when, with the gated "End early…".
+    @ViewBuilder
+    private var focusSection: some View {
+        if !model.focus.windows.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Focus windows from nell").font(.caption.bold())
+                ForEach(model.focus.windows) { window in
+                    if model.pending == .endFocus(window.id) {
+                        pendingControls(label: "Ending this focus window")
+                    } else {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(focusTimes(window)).font(.caption)
+                                Text(window.targets.map(\.value).joined(separator: ", "))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            Button("End early…") {
+                                model.tick()
+                                model.requestEndFocus(window.id)
+                            }
+                            .font(.caption)
+                            .disabled(model.pending != nil)
+                        }
+                    }
+                }
+                Text("Each window ends by itself. Ending one early takes the \(model.settings.cooldownMinutes)-minute wait and your password.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.08)))
+        }
+    }
+
+    /// The planned end. A window counts protected time, not the clock, so after the Mac was off it runs longer.
+    private func focusTimes(_ window: FocusWindow) -> String {
+        let end = window.endsAt.formatted(date: .omitted, time: .shortened)
+        if model.activeFocusIDs.contains(window.id) {
+            let left = model.focusRemaining(window) ?? 0
+            let extra = left - max(0, window.endsAt.timeIntervalSince(Date()))
+            if extra >= 60 { return "On until \(end), +\(Int(extra / 60)) min for time the Mac was off" }
+            return "On until \(end)"
+        }
+        return "\(window.startsAt.formatted(date: .abbreviated, time: .shortened)) to \(end)"
+    }
+
+    private var syncSection: some View {
+        DisclosureGroup(isExpanded: $showSync) {
+            SyncSettingsView(sync: sync).padding(.top, 4)
+        } label: {
+            Text("nell sync").font(.caption)
+        }
+    }
+
+    /// The gate lengths. Editable only while nothing is enforced (blocking off, no focus window active)
+    /// and nothing is pending; the steppers'
     /// ranges start at the 5/2-minute floor, so the gate can only be made stricter.
     private var settingsSection: some View {
         DisclosureGroup(isExpanded: $showSettings) {
@@ -358,6 +421,7 @@ struct MenuBarView: View {
 
     private var settingsHint: String {
         if model.isBlocking { return "Turn off blocking to change these." }
+        if model.isEnforcing { return "Wait for the focus window to end to change these." }
         if model.pending != nil { return "Finish or cancel the pending removal first." }
         return "Minimums are \(FrictionSettings.cooldownRange.lowerBound) and "
             + "\(FrictionSettings.windowRange.lowerBound) minutes."

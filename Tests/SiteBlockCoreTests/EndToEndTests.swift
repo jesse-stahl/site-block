@@ -37,7 +37,8 @@ final class EndToEndTests: XCTestCase {
             store: BlockListStore(url: dir.appendingPathComponent("blocklist.json")),
             hosts: DiskHosts(path: hostsPath),
             auth: OKAuth(),
-            clock: { clockNow }
+            clock: { clockNow },
+            uptime: { clockNow.timeIntervalSinceReferenceDate }
         )
 
         // 1. Strengthen: turn on + add a domain (instant). The real hosts file gets the region.
