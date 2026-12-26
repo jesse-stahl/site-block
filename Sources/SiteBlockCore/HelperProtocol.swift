@@ -39,6 +39,10 @@ public enum HelperInfo {
     /// The hosts currently present in the managed region (for reconciliation on launch).
     func currentManagedHosts(withReply reply: @escaping (_ hosts: [String]) -> Void)
 
+    /// `HostsFile.digest(of:)` of the managed region, for the periodic check — the full list can
+    /// be tens of thousands of hosts. Nil if the file can't be read.
+    func managedHostsDigest(withReply reply: @escaping (_ digest: String?) -> Void)
+
     /// The running block-attempt tallies as JSON-encoded `BlockStats` (a Data blob keeps the XPC
     /// surface to plist-safe types). Nil if encoding fails.
     func blockStats(withReply reply: @escaping (_ statsJSON: Data?) -> Void)

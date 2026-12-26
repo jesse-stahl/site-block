@@ -50,7 +50,9 @@ public enum Domain {
 
     /// Expand a canonical host into every host that should be written to the block list:
     /// the host itself plus each auto-subdomain prefixed to it. Deduplicated, stable order
-    /// (base first, then subdomains in `autoSubdomains` order).
+    /// (base first, then subdomains in `autoSubdomains` order). Names that aren't valid hosts (a
+    /// prefix can push a long domain past the length limit) are left out: the helper refuses a
+    /// whole set over one bad host.
     public static func expand(_ host: String) -> [String] {
         var result: [String] = [host]
         var seen: Set<String> = [host]
@@ -61,7 +63,27 @@ public enum Domain {
                 result.append(candidate)
             }
         }
+        return result.filter(isValidHost)
+    }
+
+    /// The hosts in `hosts` that come from expanding a domain: every auto-subdomain is present too.
+    /// Tells the user's own (and focus) domains from adult-sites entries, which are never expanded,
+    /// using only what is in the hosts file.
+    static func expandedHosts(in hosts: Set<String>) -> Set<String> {
+        var result = Set<String>()
+        for host in hosts where host.hasPrefix("web.") {
+            let family = expand(String(host.dropFirst(4)))
+            if family.count == autoSubdomains.count + 1, family.allSatisfy(hosts.contains) {
+                result.formUnion(family)
+            }
+        }
         return result
+    }
+
+    /// The hosts whose blocked attempts may be recorded by name. Adult-sites entries are not: the
+    /// tallies must never become a history of those visits.
+    public static func countableHosts(in hosts: [String]) -> Set<String> {
+        expandedHosts(in: Set(hosts))
     }
 
     /// Convenience: normalize a raw input and expand it in one step. Returns an empty
@@ -94,6 +116,7 @@ public enum Domain {
 }
 
 private extension Character {
-    var isLowercaseASCIILetter: Bool { self >= "a" && self <= "z" }
-    var isLowercaseASCIILetterOrDigit: Bool { isLowercaseASCIILetter || (self >= "0" && self <= "9") }
+    // `isASCII` matters: a letter plus a combining mark also sorts between "a" and "z".
+    var isLowercaseASCIILetter: Bool { isASCII && self >= "a" && self <= "z" }
+    var isLowercaseASCIILetterOrDigit: Bool { isLowercaseASCIILetter || (isASCII && self >= "0" && self <= "9") }
 }

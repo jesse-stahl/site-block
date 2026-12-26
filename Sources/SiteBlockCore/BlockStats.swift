@@ -97,5 +97,13 @@ public struct BlockStatsStore {
     public func load() throws -> BlockStats { try store.load() }
 
     /// Persist the stats, creating the containing directory if needed. Written atomically.
-    public func save(_ stats: BlockStats) throws { try store.save(stats) }
+    public func save(_ stats: BlockStats) throws {
+        try store.save(stats)
+        try restrictAccess()
+    }
+
+    /// Make the file readable by its owner only: it says which blocked sites were tried.
+    public func restrictAccess() throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
 }

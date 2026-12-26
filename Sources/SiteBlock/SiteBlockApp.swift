@@ -26,6 +26,8 @@ struct SiteBlockApp: App {
             apps: helper,
             statsProvider: helper,
             notifier: BlockNotificationBanner(),
+            adultSites: AdultSiteSource(cacheURL: AdultSiteSource.defaultCacheURL(),
+                                        fetcher: AdultListDownloader()),
             focusStore: FocusScheduleStore(url: FocusScheduleStore.defaultURL()),
             bootSessionID: BootSession.id(),
             locateApp: { NSWorkspace.shared.urlsForApplications(withBundleIdentifier: $0) }
@@ -51,6 +53,8 @@ struct SiteBlockApp: App {
             while !Task.isCancelled {
                 await model.refreshStats()
                 await model.verifyEnforcement()
+                // Its own task, so a slow download never holds up the checks above.
+                Task { await model.refreshAdultSitesIfDue() }
                 await model.refreshFocus()
                 sampler.sample(seconds: 5)
                 ticks += 1

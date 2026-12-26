@@ -135,4 +135,11 @@ final class BlockStatsTests: XCTestCase {
         }
         XCTAssertEqual(recorder.stats.total, iterations)
     }
+
+    func testSavedStatsAreReadableByTheOwnerOnly() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("siteblock-stats-\(UUID().uuidString)/blockstats.json")
+        try BlockStatsStore(url: url).save(BlockStats(counts: ["facebook.com": 1]))
+        let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+    }
 }

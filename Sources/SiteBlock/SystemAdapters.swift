@@ -17,12 +17,17 @@ final class HelperClient: HostsApplying, AppBlockApplying, BlockStatsProviding, 
         }
     }
 
-    private lazy var connection: NSXPCConnection = {
+    private lazy var connection = Self.makeConnection()
+    /// Only for `managedHostsDigest`: a helper without that method drops the connection, which
+    /// must not take other calls in progress down with it.
+    private lazy var digestConnection = Self.makeConnection()
+
+    private static func makeConnection() -> NSXPCConnection {
         let connection = NSXPCConnection(machServiceName: HelperInfo.machServiceName, options: .privileged)
         connection.remoteObjectInterface = NSXPCInterface(with: HostsControlProtocol.self)
         connection.resume()
         return connection
-    }()
+    }
 
     /// Register the helper daemon via SMAppService (the one-time admin approval at first launch).
     /// The plist ships in the app bundle at `Contents/Library/LaunchDaemons/`.
@@ -47,6 +52,20 @@ final class HelperClient: HostsApplying, AppBlockApplying, BlockStatsProviding, 
         try await request { proxy, reply in proxy.currentManagedHosts(withReply: reply) }
     }
 
+    /// Digest of the live managed region, so the periodic check stays cheap with a large list.
+    /// After an app update the previous helper keeps running until a restart and doesn't have this
+    /// method, so a failed call falls back to reading the hosts.
+    func managedHostsDigest() async throws -> String {
+        let digest: String?
+        do {
+            digest = try await request(on: digestConnection) { proxy, reply in proxy.managedHostsDigest(withReply: reply) }
+        } catch {
+            return HostsFile.digest(of: try await currentManagedHosts())
+        }
+        guard let digest else { throw HelperClientError.failed("Couldn't read the hosts file") }
+        return digest
+    }
+
     /// Apply the blocked-app set to the helper, which is the only component that can see and
     /// terminate processes owned by other users' sessions.
     func applyBlockedApps(_ bundleIDs: [String]) async throws {
@@ -69,10 +88,11 @@ final class HelperClient: HostsApplying, AppBlockApplying, BlockStatsProviding, 
 
     /// Bridge a helper *query* (single-value completion handler) into async/await, surfacing
     /// connection errors as thrown errors.
-    private func request<T>(_ body: @escaping (HostsControlProtocol, @escaping (T) -> Void) -> Void) async throws -> T {
+    private func request<T>(on requested: NSXPCConnection? = nil,
+                            _ body: @escaping (HostsControlProtocol, @escaping (T) -> Void) -> Void) async throws -> T {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             let resumed = ResumeGuard()
-            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+            let proxy = (requested ?? connection).remoteObjectProxyWithErrorHandler { error in
                 if resumed.claim() { continuation.resume(throwing: error) }
             }
             guard let control = proxy as? HostsControlProtocol else {
@@ -105,6 +125,25 @@ private final class ResumeGuard: @unchecked Sendable {
         if done { return false }
         done = true
         return true
+    }
+}
+
+/// Downloads the adult-sites list, giving up as soon as it exceeds the size limit.
+struct AdultListDownloader: AdultListFetching {
+    func fetchAdultList() async throws -> Data {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 120
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let (bytes, response) = try await session.bytes(from: AdultSites.listURL)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > AdultSites.maxDownloadBytes { throw AdultListRejection.tooLarge }
+        }
+        return data
     }
 }
 
