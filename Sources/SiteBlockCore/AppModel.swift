@@ -128,6 +128,10 @@ public final class AppModel: ObservableObject {
     /// Nil → the adult-sites category is unavailable.
     private let adultSites: AdultSiteSource?
     private var lastAdultRefresh: Date?
+    /// Whether the live block has been searched for a fuller list than the built-in one.
+    private var checkedLiveAdultHosts = false
+    /// Why the latest save of the block list failed (nil if it succeeded).
+    private var saveFailure: String?
     private static let adultRefreshInterval: TimeInterval = 7 * 24 * 60 * 60
     private static let adultRetryInterval: TimeInterval = 60 * 60
     /// The last rendered host set that included the category, reused while its inputs are unchanged.
@@ -400,14 +404,27 @@ public final class AppModel: ObservableObject {
             adultRefreshFailed = true
             return
         }
+        let cacheFailure = await adultSites.saveFailure.map { "Couldn't save the adult sites list: \($0)" }
         // Either switch may have been turned off during the download.
         if blockList.isBlocking, blockList.blocksAdultSites { await pushToSystem(apps: false) }
+        // The push clears `status`, including a failure to save the switch itself.
+        surface(saveFailure ?? cacheFailure)
     }
 
     private func loadAdultListIfNeeded() async {
-        guard let adultSites, adultList == nil else { return }
-        let loaded = await adultSites.load()
-        if adultList == nil { adultList = loaded }
+        guard let adultSites else { return }
+        if adultList == nil {
+            let loaded = await adultSites.load()
+            if adultList == nil { adultList = loaded }
+        }
+        // No usable cache: keep what is already blocked until a full download succeeds. Tried again
+        // later if the helper can't be reached.
+        guard !checkedLiveAdultHosts, adultList?.isBuiltIn == true,
+              let live = try? await hosts.currentManagedHosts() else { return }
+        checkedLiveAdultHosts = true
+        guard live.count > AdultSiteList.builtIn.domains.count else { return }
+        let recovered = await Task.detached(priority: .userInitiated) { AdultSiteList.recovered(from: live) }.value
+        if let recovered, adultList?.isBuiltIn == true { adultList = recovered }
     }
 
     // MARK: - Off-only actions (free, but only while blocking is off)
@@ -773,9 +790,11 @@ public final class AppModel: ObservableObject {
     private func persist() -> String? {
         do {
             try store.save(blockList)
+            saveFailure = nil
             return nil
         } catch {
             let message = "Couldn't save your list: \(error.localizedDescription)"
+            saveFailure = message
             status = message
             return message
         }

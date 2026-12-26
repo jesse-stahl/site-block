@@ -25,7 +25,9 @@ The list is the porn-only list from [StevenBlack/hosts](https://github.com/Steve
 about 77,000 domains). It is downloaded when the switch is first turned on, cached in
 `~/Library/Application Support/SiteBlock/adultsites.json` (apart from your own list) and refreshed
 weekly. If a refresh fails, the cached list stays; if the first download fails, a short built-in
-list is used and the app says so. Only validated domain names are taken from the download.
+list is used and the app says so. If the cached list is lost while blocking is on, the sites already
+blocked stay blocked until a new download succeeds. Attempts to open sites on this list are never
+counted or recorded. Only validated domain names are taken from the download.
 
 Limits:
 

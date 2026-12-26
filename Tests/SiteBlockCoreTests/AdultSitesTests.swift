@@ -282,6 +282,46 @@ final class AppModelAdultSitesTests: XCTestCase {
         XCTAssertEqual(second.model.blockingStatus, .active)
     }
 
+    func testLosingTheCacheKeepsTheLiveListUntilADownloadSucceeds() async throws {
+        let first = Fixture()
+        await first.model.addDomain("facebook.com")
+        await first.model.turnBlockingOn()
+        await first.model.turnAdultSitesOn()
+        let before = Set(first.hosts.live)
+        try FileManager.default.removeItem(at: first.dir.appendingPathComponent("adultsites.json"))
+
+        let second = Fixture(fetcher: FakeFetcher(.failure(FakeError())), clock: first.clock, dir: first.dir)
+        second.hosts.live = first.hosts.live
+        await second.model.reconcileOnLaunch()
+        await second.model.refreshAdultSitesIfDue()
+        XCTAssertEqual(Set(second.hosts.live), before.union(AdultSiteList.builtIn.domains))
+        XCTAssertFalse(second.model.adultList?.domains.contains("facebook.com") ?? true, "own domains stay out of the category")
+
+        second.fetcher.result = .success(listData(10_000))
+        second.clock.advance(60 * 60)
+        await second.model.refreshAdultSitesIfDue()
+        XCTAssertEqual(Set(second.hosts.live), before)
+    }
+
+    func testFailedSavesAreStillShownAfterTheDownload() async throws {
+        // A directory in a file's place makes saving it fail.
+        let f = Fixture()
+        await f.model.turnBlockingOn()
+        let list = f.dir.appendingPathComponent("blocklist.json")
+        try FileManager.default.removeItem(at: list)
+        try FileManager.default.createDirectory(at: list.appendingPathComponent("x"), withIntermediateDirectories: true)
+        await f.model.turnAdultSitesOn()
+        XCTAssertEqual(f.hosts.live.count, 10_000)
+        XCTAssertEqual(f.model.status?.hasPrefix("Couldn't save your list"), true)
+
+        let g = Fixture()
+        try FileManager.default.createDirectory(at: g.dir.appendingPathComponent("adultsites.json/x"), withIntermediateDirectories: true)
+        await g.model.turnBlockingOn()
+        await g.model.turnAdultSitesOn()
+        XCTAssertEqual(g.hosts.live.count, 10_000)
+        XCTAssertEqual(g.model.status?.hasPrefix("Couldn't save the adult sites list"), true)
+    }
+
     func testVerifyIsQuietWhenTheFullListIsLiveAndHealsDrift() async {
         let f = Fixture()
         await f.model.turnBlockingOn()

@@ -218,6 +218,10 @@ struct MenuBarView: View {
         guard let list = model.adultList else { return "Blocks a downloaded list of adult sites." }
         let count = "\(list.domains.count.formatted()) domains"
         guard let updated = list.updated else {
+            guard list.isBuiltIn else {
+                return model.isRefreshingAdultSites ? "\(count) · downloading a fresh list…"
+                    : "\(count) · kept from the current block; will download again."
+            }
             if model.isRefreshingAdultSites { return "Downloading the full list… Using a short built-in list (\(count))." }
             if model.adultRefreshFailed {
                 return "Couldn’t download the full list. Using a short built-in list (\(count)); will retry."

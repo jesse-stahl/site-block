@@ -60,10 +60,23 @@ public enum AdultListRejection: Error, Equatable {
 public struct AdultSiteList: Codable, Equatable, Sendable {
 
     public let domains: [String]
-    /// When the full list was downloaded; nil for the short built-in list.
+    /// When the full list was downloaded; nil for the short built-in list or one recovered from
+    /// the live block.
     public let updated: Date?
 
     public var isFallback: Bool { updated == nil }
+    public var isBuiltIn: Bool { self == .builtIn }
+
+    /// The category's hosts among those live in the system, for when the cache is unusable: falling
+    /// back to the built-in list would unblock nearly all of them without the gate. Nil if the live
+    /// block doesn't hold more than the built-in list.
+    static func recovered(from live: [String]) -> AdultSiteList? {
+        let expanded = Domain.expandedHosts(in: Set(live))
+        var seen = Set(builtIn.domains)
+        let rest = live.filter { !expanded.contains($0) && AdultSites.entry(from: $0) == $0 && seen.insert($0).inserted }
+        guard rest.count > builtIn.domains.count else { return nil }
+        return AdultSiteList(domains: builtIn.domains + rest, updated: nil)
+    }
 
     /// Major adult sites, enforced until the full list has been downloaded. Hosts entries match
     /// exactly, so the `www.` form is listed too.
@@ -89,6 +102,8 @@ public actor AdultSiteSource {
 
     private let store: JSONFileStore<AdultSiteList>
     private let fetcher: AdultListFetching
+    /// Why the latest download couldn't be cached (nil if it was).
+    public private(set) var saveFailure: String?
 
     public init(cacheURL: URL, fetcher: AdultListFetching) {
         self.store = JSONFileStore(url: cacheURL, empty: { AdultSiteList(domains: [], updated: nil) })
@@ -110,7 +125,12 @@ public actor AdultSiteSource {
         let domains = try AdultSites.parse(data, previousCount: cached()?.domains.count ?? 0)
         let list = AdultSiteList(domains: domains, updated: now)
         // A failed save still leaves a good list to enforce now; the next launch downloads again.
-        try? store.save(list)
+        do {
+            try store.save(list)
+            saveFailure = nil
+        } catch {
+            saveFailure = error.localizedDescription
+        }
         return list
     }
 

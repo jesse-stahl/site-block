@@ -88,4 +88,18 @@ final class DomainTests: XCTestCase {
             Domain.blocklistEntries(for: "facebook.com")
         )
     }
+
+    func testExpandLeavesOutVariantsThatAreTooLong() throws {
+        let label = String(repeating: "a", count: 61)
+        let long = [label, label, label, String(repeating: "a", count: 60)].joined(separator: ".") + ".com"
+        XCTAssertEqual(long.count, 250)
+        XCTAssertEqual(Domain.expand(long), [long, "m.\(long)", "l.\(long)"])
+        XCTAssertNoThrow(try HostsFile.validate(Domain.expand(long)))
+    }
+
+    func testOnlyExpandedDomainsAreCountable() {
+        let own = Domain.expand("facebook.com")
+        let category = ["adult.com", "www.adult.com", "m.adult.com", "web.adult.com"]
+        XCTAssertEqual(Domain.countableHosts(in: own + category), Set(own))
+    }
 }

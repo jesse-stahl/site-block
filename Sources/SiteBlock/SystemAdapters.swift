@@ -17,12 +17,17 @@ final class HelperClient: HostsApplying, AppBlockApplying, BlockStatsProviding, 
         }
     }
 
-    private lazy var connection: NSXPCConnection = {
+    private lazy var connection = Self.makeConnection()
+    /// Only for `managedHostsDigest`: a helper without that method drops the connection, which
+    /// must not take other calls in progress down with it.
+    private lazy var digestConnection = Self.makeConnection()
+
+    private static func makeConnection() -> NSXPCConnection {
         let connection = NSXPCConnection(machServiceName: HelperInfo.machServiceName, options: .privileged)
         connection.remoteObjectInterface = NSXPCInterface(with: HostsControlProtocol.self)
         connection.resume()
         return connection
-    }()
+    }
 
     /// Register the helper daemon via SMAppService (the one-time admin approval at first launch).
     /// The plist ships in the app bundle at `Contents/Library/LaunchDaemons/`.
@@ -48,8 +53,15 @@ final class HelperClient: HostsApplying, AppBlockApplying, BlockStatsProviding, 
     }
 
     /// Digest of the live managed region, so the periodic check stays cheap with a large list.
+    /// After an app update the previous helper keeps running until a restart and doesn't have this
+    /// method, so a failed call falls back to reading the hosts.
     func managedHostsDigest() async throws -> String {
-        let digest: String? = try await request { proxy, reply in proxy.managedHostsDigest(withReply: reply) }
+        let digest: String?
+        do {
+            digest = try await request(on: digestConnection) { proxy, reply in proxy.managedHostsDigest(withReply: reply) }
+        } catch {
+            return HostsFile.digest(of: try await currentManagedHosts())
+        }
         guard let digest else { throw HelperClientError.failed("Couldn't read the hosts file") }
         return digest
     }
@@ -76,10 +88,11 @@ final class HelperClient: HostsApplying, AppBlockApplying, BlockStatsProviding, 
 
     /// Bridge a helper *query* (single-value completion handler) into async/await, surfacing
     /// connection errors as thrown errors.
-    private func request<T>(_ body: @escaping (HostsControlProtocol, @escaping (T) -> Void) -> Void) async throws -> T {
+    private func request<T>(on requested: NSXPCConnection? = nil,
+                            _ body: @escaping (HostsControlProtocol, @escaping (T) -> Void) -> Void) async throws -> T {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             let resumed = ResumeGuard()
-            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+            let proxy = (requested ?? connection).remoteObjectProxyWithErrorHandler { error in
                 if resumed.claim() { continuation.resume(throwing: error) }
             }
             guard let control = proxy as? HostsControlProtocol else {

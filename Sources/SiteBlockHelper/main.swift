@@ -31,11 +31,12 @@ final class HostsControlService: NSObject, HostsControlProtocol {
             }
         })
 
-    /// In-memory copy of the managed host set, so per-hit filtering never touches the disk —
+    /// The managed hosts whose attempts are counted (never adult-sites entries), in memory so
+    /// per-hit filtering never touches the disk —
     /// browsers fire many connection attempts per visit and hits arrive on the blocked-page and
     /// TLS-sensor queues while XPC mutations arrive concurrently, hence the lock.
     private let managedLock = NSLock()
-    private var managedCache: Set<String> = []
+    private var countableCache: Set<String> = []
     /// The last digest and the hosts-file version it describes: the app asks every few seconds,
     /// and an unchanged multi-megabyte file shouldn't be re-parsed each time.
     private var digestCache: (stamp: HostsFileWriter.Stamp, digest: String)?
@@ -44,7 +45,9 @@ final class HostsControlService: NSObject, HostsControlProtocol {
         super.init()
         // Tallies survive helper restarts/reboots.
         if let saved = try? statsStore.load() { recorder.restore(saved) }
-        managedCache = Set((try? writer.currentManagedHosts()) ?? [])
+        // Files written by older versions were readable by every account.
+        try? statsStore.restrictAccess()
+        countableCache = Domain.countableHosts(in: (try? writer.currentManagedHosts()) ?? [])
 
         // Serve the blocked page on port 80 so redirected http requests get a real response, and
         // watch port 443 for the (far more common) HSTS-upgraded https attempts — we can't serve
@@ -61,14 +64,15 @@ final class HostsControlService: NSObject, HostsControlProtocol {
     }
 
     /// Count an observed access attempt — but only for hosts we are actually blocking right now,
-    /// so stray loopback traffic (local dev servers, etc.) never lands in the tallies. Note the
+    /// and never for adult-sites entries: no record of those visits exists, and stray loopback
+    /// traffic (local dev servers, etc.) never lands in the tallies. Note the
     /// guarantee's limit: loopback carries no peer identity, so a local process CAN craft hits
     /// for a currently-blocked domain. Counts are motivational display, never a security input.
     private func recordAttempt(_ host: String) {
         managedLock.lock()
-        let isManaged = managedCache.contains(host)
+        let isCountable = countableCache.contains(host)
         managedLock.unlock()
-        guard isManaged else { return }
+        guard isCountable else { return }
         // Persist only when a new event was counted (coalescing absorbs the connection storms
         // browsers fire per visit, keeping disk writes rare).
         if recorder.recordHit(host: host) {
@@ -76,10 +80,11 @@ final class HostsControlService: NSObject, HostsControlProtocol {
         }
     }
 
-    /// Refresh the in-memory managed set after a successful hosts write.
+    /// Refresh the in-memory countable set after a successful hosts write.
     private func updateManagedCache(_ hosts: [String]) {
+        let countable = Domain.countableHosts(in: hosts)
         managedLock.lock()
-        managedCache = Set(hosts)
+        countableCache = countable
         managedLock.unlock()
     }
 
