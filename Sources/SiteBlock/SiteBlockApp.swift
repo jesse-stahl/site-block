@@ -21,7 +21,9 @@ struct SiteBlockApp: App {
             auth: PasswordAuth(),
             apps: helper,
             statsProvider: helper,
-            notifier: BlockNotificationBanner()
+            notifier: BlockNotificationBanner(),
+            adultSites: AdultSiteSource(cacheURL: AdultSiteSource.defaultCacheURL(),
+                                        fetcher: AdultListDownloader())
         )
         _model = StateObject(wrappedValue: model)
 
@@ -38,6 +40,8 @@ struct SiteBlockApp: App {
             while !Task.isCancelled {
                 await model.refreshStats()
                 await model.verifyEnforcement()
+                // Its own task, so a slow download never holds up the checks above.
+                Task { await model.refreshAdultSitesIfDue() }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }

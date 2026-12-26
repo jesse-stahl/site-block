@@ -36,6 +36,9 @@ final class HostsControlService: NSObject, HostsControlProtocol {
     /// TLS-sensor queues while XPC mutations arrive concurrently, hence the lock.
     private let managedLock = NSLock()
     private var managedCache: Set<String> = []
+    /// The last digest and the hosts-file version it describes: the app asks every few seconds,
+    /// and an unchanged multi-megabyte file shouldn't be re-parsed each time.
+    private var digestCache: (stamp: HostsFileWriter.Stamp, digest: String)?
 
     override init() {
         super.init()
@@ -102,6 +105,27 @@ final class HostsControlService: NSObject, HostsControlProtocol {
 
     func currentManagedHosts(withReply reply: @escaping ([String]) -> Void) {
         reply((try? writer.currentManagedHosts()) ?? [])
+    }
+
+    func managedHostsDigest(withReply reply: @escaping (String?) -> Void) {
+        // Stamp first: if the file changes while being read, the next call sees a new stamp.
+        let stamp = writer.stamp()
+        managedLock.lock()
+        let cached = digestCache
+        managedLock.unlock()
+        if let cached, cached.stamp == stamp {
+            reply(cached.digest)
+            return
+        }
+        guard let hosts = try? writer.currentManagedHosts() else {
+            reply(nil)
+            return
+        }
+        let digest = HostsFile.digest(of: hosts)
+        managedLock.lock()
+        digestCache = stamp.map { ($0, digest) }
+        managedLock.unlock()
+        reply(digest)
     }
 
     func blockStats(withReply reply: @escaping (Data?) -> Void) {

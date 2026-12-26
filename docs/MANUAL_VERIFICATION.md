@@ -178,3 +178,30 @@ it can only be verified on a real Mac with the helper approved.
 8. **Turn off blocking** (gated) → after confirming, both Discord and Steam launch normally and
    `blockedapps.json` contains `[]`.
 9. Sanity: SiteBlock itself and Finder never appear in the **Add app…** menu.
+
+## 10. Adult sites category
+
+The full list (about 77,000 domains, a hosts file of several MB) only meets the real XPC
+connection, `/etc/hosts` and the system resolver here.
+
+1. After updating from an older build, restart the helper so app and helper match:
+   `sudo launchctl kickstart -k system/today.siteblock.helper`.
+2. Before switching it on, time a few ordinary sites in each browser, and note
+   `time dscacheutil -q host -a name apple.com`.
+3. With blocking **on**, switch **Adult sites** on. No prompt; the row first shows the short
+   built-in list, then the full domain count and today's date. The header stays **Blocking on**,
+   the popover stays responsive, and no domains are listed.
+4. Pick a domain from the managed region of `/etc/hosts` and confirm it is blocked in **Chrome**,
+   **Firefox** and **Safari**. Repeat with each browser's secure DNS setting on, and note any that
+   bypass the block.
+5. **Browsing speed:** repeat step 2 with the full list active, including after a reboot. Pages
+   should not load noticeably slower, and `mDNSResponder`, SiteBlock and SiteBlockHelper should
+   sit near 0% CPU in Activity Monitor when idle.
+6. Leave it for a minute and confirm the modification time of `/etc/hosts` does not change
+   (`stat -f %m /etc/hosts`).
+7. Switch **Adult sites** off: the cooldown, confirm window and Mac password all apply. Afterwards
+   your own domains are still blocked and the category's are gone from `/etc/hosts`.
+8. **Failed first download:** with the switch off, quit SiteBlock, delete
+   `~/Library/Application Support/SiteBlock/adultsites.json`, disconnect from the network, reopen
+   and switch it on. The row says the full list couldn't be downloaded and a short built-in list is
+   in use.

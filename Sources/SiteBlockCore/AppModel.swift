@@ -11,6 +11,14 @@ public protocol HostsApplying {
     /// `apply` actually landed — a call returning success doesn't prove the privileged helper ran
     /// (e.g. it hasn't been approved), so we read the live region back to confirm.
     func currentManagedHosts() async throws -> [String]
+    /// `HostsFile.digest(of:)` of the hosts currently enforced — the cheap form of the read-back.
+    func managedHostsDigest() async throws -> String
+}
+
+public extension HostsApplying {
+    func managedHostsDigest() async throws -> String {
+        HostsFile.digest(of: try await currentManagedHosts())
+    }
 }
 
 /// Applies the blocked-app set to the system (via the privileged helper in production, a fake in
@@ -45,8 +53,9 @@ public protocol BlockNotifying {
 /// The observable app state and all of SiteBlock's action logic, independent of SwiftUI so it can
 /// be unit-tested. Enforces the asymmetric friction model:
 ///
-/// - **Strengthen** (turn ON, add or resume a domain/app) — applied immediately, no gate.
-/// - **Weaken** (turn OFF, remove a domain/app) — routed through `FrictionMachine`: a cooldown
+/// - **Strengthen** (turn ON, add or resume a domain/app, switch on adult sites) — applied
+///   immediately, no gate.
+/// - **Weaken** (turn OFF, remove a domain/app, switch off adult sites while blocking) — routed through `FrictionMachine`: a cooldown
 ///   (5 min or longer, per `FrictionSettings`), then a confirmation window (2 min or longer), then
 ///   a Mac-password prompt.
 /// - **Off-only** (pause a domain/app, change the gate lengths) — free, but only while blocking is
@@ -67,6 +76,7 @@ public final class AppModel: ObservableObject {
         case removeDomain(String)
         /// Remove an app, identified by bundle identifier.
         case removeApp(String)
+        case turnOffAdultSites
     }
 
     /// How enforcement in the *system* stands relative to the user's intent.
@@ -91,6 +101,11 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var blockStats = BlockStats()
     /// The last observed time, refreshed on every `tick()` — used by the display helpers.
     @Published public private(set) var now: Date
+    /// The adult-sites list in use (nil until it is first needed).
+    @Published public private(set) var adultList: AdultSiteList?
+    @Published public private(set) var isRefreshingAdultSites = false
+    /// Whether the latest download failed or was rejected, leaving the previous list in use.
+    @Published public private(set) var adultRefreshFailed = false
 
     private let store: BlockListStore
     private let hosts: HostsApplying
@@ -100,6 +115,13 @@ public final class AppModel: ObservableObject {
     private let appBlocker: AppBlockApplying?
     private let statsProvider: BlockStatsProviding?
     private let notifier: BlockNotifying?
+    /// Nil → the adult-sites category is unavailable.
+    private let adultSites: AdultSiteSource?
+    private var lastAdultRefresh: Date?
+    private static let adultRefreshInterval: TimeInterval = 7 * 24 * 60 * 60
+    private static let adultRetryInterval: TimeInterval = 60 * 60
+    /// The last rendered host set that included the category, reused while its inputs are unchanged.
+    private var desired: DesiredHosts?
     private let clock: () -> Date
     /// Time of the last posted notification per target, for rate-limiting. Keyed by the domain
     /// for sites and by `BlockedApp.statsKey` for apps, so the two namespaces can't collide.
@@ -114,6 +136,7 @@ public final class AppModel: ObservableObject {
                 apps: AppBlockApplying? = nil,
                 statsProvider: BlockStatsProviding? = nil,
                 notifier: BlockNotifying? = nil,
+                adultSites: AdultSiteSource? = nil,
                 notificationInterval: TimeInterval = 60,
                 clock: @escaping () -> Date = { Date() }) {
         self.store = store
@@ -122,6 +145,7 @@ public final class AppModel: ObservableObject {
         self.appBlocker = apps
         self.statsProvider = statsProvider
         self.notifier = notifier
+        self.adultSites = adultSites
         self.notificationInterval = notificationInterval
         self.clock = clock
         self.now = clock()
@@ -134,6 +158,7 @@ public final class AppModel: ObservableObject {
     public var domains: [String] { blockList.domains }
     public var apps: [BlockedApp] { blockList.apps }
     public var settings: FrictionSettings { blockList.settings }
+    public var blocksAdultSites: Bool { blockList.blocksAdultSites }
 
     public func isDomainPaused(_ domain: String) -> Bool { blockList.isDomainPaused(domain) }
     public func isAppPaused(_ bundleID: String) -> Bool { blockList.isAppPaused(bundleID) }
@@ -193,8 +218,26 @@ public final class AppModel: ObservableObject {
 
     /// True if the live managed hosts region is exactly ours (unreachable helper → false).
     private func hostsVerified() async -> Bool {
-        guard let live = try? await hosts.currentManagedHosts() else { return false }
-        return Set(live) == Set(blockList.allBlockedHosts())
+        guard let live = try? await hosts.managedHostsDigest() else { return false }
+        let expected = await desiredHosts()
+        return live == expected.digest
+    }
+
+    /// Everything the hosts file should block right now. With the category on, merging and hashing
+    /// ~77,000 hosts runs off the main thread, looping if the list changed in the meantime so a
+    /// stale set is never returned.
+    private func desiredHosts() async -> DesiredHosts {
+        while true {
+            if blockList.blocksAdultSites { await loadAdultListIfNeeded() }
+            let own = blockList.allBlockedHosts()
+            guard blockList.blocksAdultSites, let adult = adultList else {
+                return DesiredHosts(own: own, adult: nil)
+            }
+            if let desired, desired.own == own, desired.adult == adult { return desired }
+            desired = await Task.detached(priority: .userInitiated) {
+                DesiredHosts(own: own, adult: adult)
+            }.value
+        }
     }
 
     /// True if the helper's live app set is exactly ours (or app blocking isn't wired up).
@@ -269,6 +312,68 @@ public final class AppModel: ObservableObject {
         let saveError = persist()
         await pushToSystem()
         surface(saveError)
+    }
+
+    // MARK: - Adult sites category
+
+    /// Switch the category on. Instant: the cached (or short built-in) list is enforced right
+    /// away, then the full list is downloaded if needed and swapped in.
+    public func turnAdultSitesOn() async {
+        guard adultSites != nil, !blockList.blocksAdultSites else { return }
+        blockList.blocksAdultSites = true
+        lastAdultRefresh = nil
+        status = nil
+        let saveError = persist()
+        if blockList.isBlocking { await pushToSystem(apps: false) }
+        surface(saveError)
+        await refreshAdultSitesIfDue()
+    }
+
+    /// Switch the category off (which is also how it is paused: the list stays cached). Free while
+    /// blocking is off; otherwise it starts the friction cooldown, and is a no-op if another
+    /// weaken action is already in flight (see `requestTurnOff`).
+    public func turnAdultSitesOff() {
+        guard blockList.blocksAdultSites else { return }
+        guard blockList.isBlocking else {
+            blockList.blocksAdultSites = false
+            persist()
+            return
+        }
+        guard pending == nil else { return }
+        pending = .turnOffAdultSites
+        friction.request(now: clock())
+    }
+
+    /// Download the list if the category is on and the cached copy is missing or a week old. A
+    /// failure keeps the current list and is retried after an hour. Called on a timer by the app.
+    public func refreshAdultSitesIfDue() async {
+        guard let adultSites, blockList.blocksAdultSites else { return }
+        await loadAdultListIfNeeded()
+        let current = clock()
+        guard !isRefreshingAdultSites else { return }
+        if let updated = adultList?.updated,
+           (0..<Self.adultRefreshInterval).contains(current.timeIntervalSince(updated)) { return }
+        if let last = lastAdultRefresh,
+           (0..<Self.adultRetryInterval).contains(current.timeIntervalSince(last)) { return }
+
+        lastAdultRefresh = current
+        isRefreshingAdultSites = true
+        defer { isRefreshingAdultSites = false }
+        do {
+            adultList = try await adultSites.refresh(now: current)
+            adultRefreshFailed = false
+        } catch {
+            adultRefreshFailed = true
+            return
+        }
+        // Either switch may have been turned off during the download.
+        if blockList.isBlocking, blockList.blocksAdultSites { await pushToSystem(apps: false) }
+    }
+
+    private func loadAdultListIfNeeded() async {
+        guard let adultSites, adultList == nil else { return }
+        let loaded = await adultSites.load()
+        if adultList == nil { adultList = loaded }
     }
 
     // MARK: - Off-only actions (free, but only while blocking is off)
@@ -377,6 +482,7 @@ public final class AppModel: ObservableObject {
         case .turnOff: reason = "turn off blocking"
         case .removeDomain(let d): reason = "remove \(d) from your block list"
         case .removeApp(let id): reason = "remove \(blockList.appName(for: id) ?? id) from your block list"
+        case .turnOffAdultSites: reason = "stop blocking adult sites"
         }
         guard await auth.authenticate(reason: reason) else {
             status = "Authentication cancelled."
@@ -415,6 +521,11 @@ public final class AppModel: ObservableObject {
             blockList.removeApp(bundleID: id)
             let saveError = persist()
             if blockList.isBlocking { await pushToSystem(hosts: false) }
+            surface(saveError)
+        case .turnOffAdultSites:
+            blockList.blocksAdultSites = false
+            let saveError = persist()
+            if blockList.isBlocking { await pushToSystem(apps: false) }
             surface(saveError)
         }
         friction.reset()
@@ -545,7 +656,10 @@ public final class AppModel: ObservableObject {
     private func pushToSystem(hosts pushHosts: Bool = true, apps pushApps: Bool = true) async {
         var failure: String?
         if pushHosts {
-            do { try await hosts.apply(blockList.allBlockedHosts()) }
+            let desired = await desiredHosts()
+            // Blocking may have been turned off while the set was rendered.
+            guard blockList.isBlocking else { return }
+            do { try await hosts.apply(desired.hosts) }
             catch { failure = error.localizedDescription }
         }
         if pushApps, let appBlocker {

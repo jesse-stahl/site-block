@@ -22,6 +22,10 @@ public struct BlockList: Codable, Equatable {
     /// Whether blocking is currently active.
     public var isBlocking: Bool
 
+    /// Whether the "Adult sites" category is switched on. Only the switch lives here; the list
+    /// itself is cached separately (see `AdultSiteSource`). Gating is the caller's responsibility.
+    public var blocksAdultSites: Bool
+
     /// The weaken gate's lengths. Gating changes to them is the caller's responsibility.
     public var settings: FrictionSettings
 
@@ -32,20 +36,22 @@ public struct BlockList: Codable, Equatable {
         self.pausedDomains = []
         self.pausedApps = []
         self.isBlocking = isBlocking
+        self.blocksAdultSites = false
         self.settings = settings
     }
 
     private enum CodingKeys: String, CodingKey {
-        case domains, apps, pausedDomains, pausedApps, isBlocking, settings
+        case domains, apps, pausedDomains, pausedApps, isBlocking, blocksAdultSites, settings
     }
 
-    /// Custom decoding so block lists saved by older versions (no `apps`, pause or `settings`
-    /// keys) still load. Pause entries that no longer match a listed item are dropped.
+    /// Custom decoding so block lists saved by older versions (no `apps`, pause, `settings` or
+    /// `blocksAdultSites` keys) still load. Pause entries that no longer match a listed item are dropped.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         domains = try c.decodeIfPresent([String].self, forKey: .domains) ?? []
         apps = try c.decodeIfPresent([BlockedApp].self, forKey: .apps) ?? []
         isBlocking = try c.decodeIfPresent(Bool.self, forKey: .isBlocking) ?? false
+        blocksAdultSites = try c.decodeIfPresent(Bool.self, forKey: .blocksAdultSites) ?? false
         settings = try c.decodeIfPresent(FrictionSettings.self, forKey: .settings) ?? FrictionSettings()
         pausedDomains = []
         pausedApps = []

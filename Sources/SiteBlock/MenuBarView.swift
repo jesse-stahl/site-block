@@ -31,6 +31,7 @@ struct MenuBarView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     domainList
+                    adultSitesRow
                     appSection
                 }
             }
@@ -181,6 +182,46 @@ struct MenuBarView: View {
                      onRemove: { model.requestRemove(domain) }) {
             Text(domain).font(.body.monospaced())
         }
+    }
+
+    /// The "Adult sites" category: one switch with the list's size and age. The domains themselves
+    /// are never shown. Switching off while blocking is on goes through the friction gate.
+    private var adultSitesRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(get: { model.blocksAdultSites }, set: { on in
+                if on {
+                    Task { await model.turnAdultSitesOn() }
+                } else {
+                    model.tick()
+                    model.turnAdultSitesOff()
+                }
+            })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Adult sites")
+                    Text(adultSitesCaption).font(.caption2).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .disabled(model.blocksAdultSites && model.isBlocking && model.pending != nil)
+            if model.pending == .turnOffAdultSites {
+                pendingControls(label: "Turning adult sites off")
+            }
+        }
+    }
+
+    private var adultSitesCaption: String {
+        guard let list = model.adultList else { return "Blocks a downloaded list of adult sites." }
+        let count = "\(list.domains.count.formatted()) domains"
+        guard let updated = list.updated else {
+            if model.isRefreshingAdultSites { return "Downloading the full list… Using a short built-in list (\(count))." }
+            if model.adultRefreshFailed {
+                return "Couldn’t download the full list. Using a short built-in list (\(count)); will retry."
+            }
+            return "Short built-in list (\(count))."
+        }
+        let caption = "\(count) · updated \(updated.formatted(date: .abbreviated, time: .omitted))"
+        return model.adultRefreshFailed ? caption + " · last refresh failed" : caption
     }
 
     /// Blocked apps: an "Add app…" menu (instant) and the list with the same gated remove flow.

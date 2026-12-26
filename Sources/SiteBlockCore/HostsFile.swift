@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Renders, parses and edits the SiteBlock-managed region of an `/etc/hosts`-style file.
@@ -15,6 +16,23 @@ public enum HostsFile {
 
     /// The loopback IPv4 address blocked hosts are redirected to.
     static let loopbackIPv4 = "127.0.0.1"
+
+    /// The most hosts a managed region may hold.
+    static let maxHosts = 250_000
+
+    /// Throws unless every host is a plain valid domain and the set is within `maxHosts`. The
+    /// privileged writer runs this itself, so nothing the app sends can inject other lines.
+    static func validate(_ hosts: [String]) throws {
+        guard hosts.count <= maxHosts else { throw HostsFileError.tooManyHosts }
+        guard hosts.allSatisfy(Domain.isValidHost) else { throw HostsFileError.invalidHost }
+    }
+
+    /// A digest of a host set, ignoring order and duplicates. Lets the app check what is live
+    /// without moving the whole list over XPC every few seconds.
+    public static func digest(of hosts: [String]) -> String {
+        let canonical = Set(hosts).sorted().joined(separator: "\n")
+        return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     /// The managed region text (markers included) for the given hosts, without a trailing newline.
     public static func renderRegion(_ hosts: [String]) -> String {
@@ -88,6 +106,17 @@ public enum HostsFile {
     }
 }
 
+public enum HostsFileError: LocalizedError, Equatable {
+    case tooManyHosts, invalidHost
+
+    public var errorDescription: String? {
+        switch self {
+        case .tooManyHosts: return "Too many sites to block."
+        case .invalidHost: return "The block list contains an invalid domain."
+        }
+    }
+}
+
 /// File-backed application of the managed hosts region. The path is injectable so tests operate
 /// on a temp file and the app/helper point it at `/etc/hosts`.
 public struct HostsFileWriter {
@@ -109,16 +138,35 @@ public struct HostsFileWriter {
         return try String(contentsOf: path, encoding: .utf8)
     }
 
-    /// Apply `hosts` to the managed region and write atomically. Empty `hosts` removes the region.
+    /// Validate `hosts`, apply them to the managed region and write atomically. Empty `hosts`
+    /// removes the region. The file is left alone if its content wouldn't change.
     public func apply(_ hosts: [String]) throws {
-        let updated = HostsFile.applying(hosts, to: try read())
-        try writeAtomically(updated)
+        try HostsFile.validate(hosts)
+        let current = try read()
+        let updated = HostsFile.applying(hosts, to: current)
+        if updated != current { try writeAtomically(updated) }
     }
 
-    /// Remove the managed region and write atomically.
+    /// Remove the managed region and write atomically (only if there is one).
     public func removeRegion() throws {
-        let updated = HostsFile.removing(from: try read())
-        try writeAtomically(updated)
+        let current = try read()
+        let updated = HostsFile.removing(from: current)
+        if updated != current { try writeAtomically(updated) }
+    }
+
+    /// Identifies one version of the file on disk, so an unchanged file needn't be re-parsed.
+    public struct Stamp: Equatable {
+        let inode: UInt64?
+        let size: UInt64?
+        let modified: Date?
+    }
+
+    /// The file's current stamp, or nil if it can't be read.
+    public func stamp() -> Stamp? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path.path) else { return nil }
+        return Stamp(inode: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                     size: (attributes[.size] as? NSNumber)?.uint64Value,
+                     modified: attributes[.modificationDate] as? Date)
     }
 
     /// The hosts currently in the managed region on disk.

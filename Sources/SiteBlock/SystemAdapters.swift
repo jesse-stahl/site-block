@@ -47,6 +47,13 @@ final class HelperClient: HostsApplying, AppBlockApplying, BlockStatsProviding, 
         try await request { proxy, reply in proxy.currentManagedHosts(withReply: reply) }
     }
 
+    /// Digest of the live managed region, so the periodic check stays cheap with a large list.
+    func managedHostsDigest() async throws -> String {
+        let digest: String? = try await request { proxy, reply in proxy.managedHostsDigest(withReply: reply) }
+        guard let digest else { throw HelperClientError.failed("Couldn't read the hosts file") }
+        return digest
+    }
+
     /// Apply the blocked-app set to the helper, which is the only component that can see and
     /// terminate processes owned by other users' sessions.
     func applyBlockedApps(_ bundleIDs: [String]) async throws {
@@ -105,6 +112,25 @@ private final class ResumeGuard: @unchecked Sendable {
         if done { return false }
         done = true
         return true
+    }
+}
+
+/// Downloads the adult-sites list, giving up as soon as it exceeds the size limit.
+struct AdultListDownloader: AdultListFetching {
+    func fetchAdultList() async throws -> Data {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 120
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let (bytes, response) = try await session.bytes(from: AdultSites.listURL)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > AdultSites.maxDownloadBytes { throw AdultListRejection.tooLarge }
+        }
+        return data
     }
 }
 

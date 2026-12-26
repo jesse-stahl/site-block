@@ -94,6 +94,7 @@ public enum Domain {
 }
 
 private extension Character {
-    var isLowercaseASCIILetter: Bool { self >= "a" && self <= "z" }
-    var isLowercaseASCIILetterOrDigit: Bool { isLowercaseASCIILetter || (self >= "0" && self <= "9") }
+    // `isASCII` matters: a letter plus a combining mark also sorts between "a" and "z".
+    var isLowercaseASCIILetter: Bool { isASCII && self >= "a" && self <= "z" }
+    var isLowercaseASCIILetterOrDigit: Bool { isLowercaseASCIILetter || (isASCII && self >= "0" && self <= "9") }
 }

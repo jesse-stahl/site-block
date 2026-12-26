@@ -11,11 +11,27 @@ restrictions, deliberately slow to remove them.**
 - **Tune while off** — with blocking off you can pause individual sites/apps (they stay listed but
   are left out of the block) and lengthen the wait / confirm window (5 and 2 minutes are the
   minimum). Resuming a paused item works any time and applies instantly.
+- **Adult sites in one click** — an optional category switch, off by default. Switching it on is
+  instant; switching it off while blocking is on goes through the same cooldown and password.
 
 Blocking works by writing a managed region into `/etc/hosts` (each domain → `127.0.0.1` + `::1`),
 so it covers every browser at once and persists across restarts. `www.` and common subdomains are
 covered automatically. `http://` sites show a custom blocked page; `https://` sites show the
 browser's own security warning (a documented limitation — see below).
+
+### Adult sites category
+
+The list is the porn-only list from [StevenBlack/hosts](https://github.com/StevenBlack/hosts) (MIT,
+about 77,000 domains). It is downloaded when the switch is first turned on, cached in
+`~/Library/Application Support/SiteBlock/adultsites.json` (apart from your own list) and refreshed
+weekly. If a refresh fails, the cached list stays; if the first download fails, a short built-in
+list is used and the app says so. Only validated domain names are taken from the download.
+
+Limits:
+
+- It cannot catch new or unlisted sites, or adult content on mixed sites like Reddit or X.
+- Only the exact hosts on the list are blocked — unlike your own domains, subdomains are not added.
+- A VPN, a proxy or a browser's secure DNS (DNS over HTTPS) may bypass it.
 
 ## Architecture
 
@@ -54,5 +70,5 @@ walkthrough is in [`docs/MANUAL_VERIFICATION.md`](docs/MANUAL_VERIFICATION.md).
 ## Scope
 
 v1 is a single-Mac focus tool. Out of scope: iPhone/Windows, scheduling, Pomodoro sessions,
-preset category lists, text-file import, remember-password-for-session, and signed/App-Store
+preset category lists other than adult sites, text-file import, remember-password-for-session, and signed/App-Store
 distribution.
