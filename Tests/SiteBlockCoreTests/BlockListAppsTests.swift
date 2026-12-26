@@ -25,6 +25,10 @@ final class BlockListAppsTests: XCTestCase {
         XCTAssertTrue(list.apps.isEmpty)
         XCTAssertFalse(AppBlockPolicy.isBlockable("COM.APPLE.LOGINWINDOW"))
         XCTAssertTrue(AppBlockPolicy.isBlockable("com.hnc.Discord"))
+        // The password and Touch ID prompts: blocking them would make the gate impossible to pass.
+        for agent in ["com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent", "com.apple.authorizationhost", "com.apple.authd"] {
+            XCTAssertFalse(AppBlockPolicy.isBlockable(agent), agent)
+        }
     }
 
     func testAppLookupReturnsCanonicalEntry() {

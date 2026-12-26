@@ -23,9 +23,11 @@ private final class FakeFetcher: AdultListFetching, @unchecked Sendable {
     func fetchAdultList() async throws -> Data { calls += 1; return try result.get() }
 }
 
+/// Wall clock and uptime move together unless a test moves one alone.
 private final class TestClock: @unchecked Sendable {
     var now = Date(timeIntervalSinceReferenceDate: 5_000_000)
-    func advance(_ s: TimeInterval) { now = now.addingTimeInterval(s) }
+    var uptime: TimeInterval = 1_000
+    func advance(_ s: TimeInterval) { now = now.addingTimeInterval(s); uptime += s }
 }
 
 /// A hosts file listing site0.com, site1.com, …
@@ -194,7 +196,7 @@ final class AppModelAdultSitesTests: XCTestCase {
                              hosts: hosts, auth: auth,
                              adultSites: AdultSiteSource(cacheURL: dir.appendingPathComponent("adultsites.json"),
                                                          fetcher: fetcher),
-                             clock: { clock.now })
+                             clock: { clock.now }, uptime: { clock.uptime })
         }
     }
 
@@ -314,6 +316,38 @@ final class AppModelAdultSitesTests: XCTestCase {
         XCTAssertFalse(f.model.blocksAdultSites)
         XCTAssertEqual(f.hosts.live, [])
         XCTAssertTrue(f.model.isBlocking, "only the category was switched off")
+        XCTAssertEqual(f.model.blockingStatus, .active)
+    }
+
+    func testMovingTheClockForwardDoesNotShortenTheSwitchOffWait() async {
+        let f = Fixture()
+        await f.model.turnBlockingOn()
+        await f.model.turnAdultSitesOn()
+        f.model.turnAdultSitesOff()
+        f.clock.now = f.clock.now.addingTimeInterval(330)
+        f.model.tick()
+        XCTAssertFalse(f.model.canConfirm)
+        XCTAssertEqual(f.model.pending, .turnOffAdultSites)
+    }
+
+    /// The category belongs to the block list: a focus window neither enforces it nor drops it.
+    func testFocusWindowsCombineWithTheCategory() async {
+        let f = Fixture()
+        await f.model.turnAdultSitesOn()
+        let window = FocusWindowSpec(id: "f1", templateID: "prop001", targets: [BlockTarget(kind: .domain, value: "x.com")],
+                                     startsAt: f.clock.now, endsAt: f.clock.now.addingTimeInterval(3600))
+        let added = await f.model.addFocusWindow(window)
+        XCTAssertTrue(added)
+        XCTAssertEqual(Set(f.hosts.live), Set(Domain.expand("x.com")), "blocking is off, so only the window is enforced")
+        XCTAssertEqual(f.model.blockingStatus, .active)
+
+        await f.model.turnBlockingOn()
+        XCTAssertEqual(f.hosts.live.count, Domain.expand("x.com").count + 10_000)
+        XCTAssertEqual(f.model.blockingStatus, .active)
+
+        f.clock.advance(3601)
+        await f.model.refreshFocus()
+        XCTAssertEqual(f.hosts.live.count, 10_000, "the window ended; the category stays")
         XCTAssertEqual(f.model.blockingStatus, .active)
     }
 

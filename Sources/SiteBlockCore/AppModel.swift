@@ -62,8 +62,10 @@ public protocol BlockNotifying {
 ///   off, where there is nothing live to weaken. With blocking on they're unavailable: the way
 ///   there is turning blocking off, which pays the gate.
 ///
-/// Time comes from an injected `clock` closure (defaults to `Date()`), so the view can drive a
-/// real display timer while tests drive it deterministically. Critically, the confirmation window
+/// Time comes from two injected clocks: `clock` (the wall clock, `Date()`) and `uptime` (the
+/// sleep-inclusive monotonic clock, `MonotonicClock.now`). The gate's wait and confirm window and
+/// focus windows run on the monotonic clock, so changing the Mac's clock can't shorten the wait,
+/// stretch the confirm window, or end or pause a focus window. Critically, the confirmation window
 /// is re-evaluated against the clock *after* the (possibly slow) auth prompt returns, so a slow
 /// authentication can never let an expired window confirm. Pending timers are never persisted and
 /// are reset by `reconcileOnLaunch()`.
@@ -77,13 +79,15 @@ public final class AppModel: ObservableObject {
         /// Remove an app, identified by bundle identifier.
         case removeApp(String)
         case turnOffAdultSites
+        /// End a focus window from nell before its end (by window id).
+        case endFocus(String)
     }
 
     /// How enforcement in the *system* stands relative to the user's intent.
     public enum BlockingStatus: Equatable {
-        /// Blocking is intentionally off.
+        /// Nothing is enforced: blocking is off and no focus window is active.
         case off
-        /// Blocking is on AND verified to be enforced in `/etc/hosts` right now.
+        /// Blocking is on (or a focus window is active) AND verified to be enforced right now.
         case active
         /// Blocking is on (intent) but the system write has NOT landed — nothing is actually
         /// blocked (typically the privileged helper isn't approved). The UI must surface this.
@@ -99,13 +103,19 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var systemBlockVerified: Bool = false
     /// The latest block-attempt tallies fetched from the helper (empty until the first refresh).
     @Published public private(set) var blockStats = BlockStats()
-    /// The last observed time, refreshed on every `tick()` — used by the display helpers.
+    /// The last observed wall-clock time, refreshed on every `tick()`.
     @Published public private(set) var now: Date
     /// The adult-sites list in use (nil until it is first needed).
     @Published public private(set) var adultList: AdultSiteList?
     @Published public private(set) var isRefreshingAdultSites = false
     /// Whether the latest download failed or was rejected, leaving the previous list in use.
     @Published public private(set) var adultRefreshFailed = false
+    /// The monotonic clock as a `Date`, refreshed on every `tick()`: what the friction gate runs on.
+    @Published public private(set) var gateNow: Date
+    /// Focus windows from nell (see `FocusSchedule`). Each blocks its targets until it ends by itself.
+    @Published public private(set) var focus: FocusSchedule
+    /// Ids of the windows blocking right now, as last enforced.
+    @Published public private(set) var activeFocusIDs: Set<String> = []
 
     private let store: BlockListStore
     private let hosts: HostsApplying
@@ -129,6 +139,14 @@ public final class AppModel: ObservableObject {
     /// Minimum gap between notifications for the same domain — a blocked page reload spree
     /// shouldn't buzz the user every few seconds.
     private let notificationInterval: TimeInterval
+    private let focusStore: FocusScheduleStore?
+    /// Seconds since boot, including sleep (`MonotonicClock.now`): the gate and focus windows run on it, so
+    /// changing the wall clock can't move them.
+    private let uptime: () -> TimeInterval
+    /// `kern.bootsessionuuid` (empty if unknown): a focus window's monotonic mark only holds within its boot.
+    private let bootSessionID: String
+    /// Where Launch Services finds an app (the app passes NSWorkspace): remote commands refuse anything under /System.
+    let locateApp: (String) -> [URL]
 
     public init(store: BlockListStore,
                 hosts: HostsApplying,
@@ -138,7 +156,11 @@ public final class AppModel: ObservableObject {
                 notifier: BlockNotifying? = nil,
                 adultSites: AdultSiteSource? = nil,
                 notificationInterval: TimeInterval = 60,
-                clock: @escaping () -> Date = { Date() }) {
+                clock: @escaping () -> Date = { Date() },
+                focusStore: FocusScheduleStore? = nil,
+                uptime: @escaping () -> TimeInterval = MonotonicClock.now,
+                bootSessionID: String = "",
+                locateApp: @escaping (String) -> [URL] = { _ in [] }) {
         self.store = store
         self.hosts = hosts
         self.auth = auth
@@ -148,7 +170,13 @@ public final class AppModel: ObservableObject {
         self.adultSites = adultSites
         self.notificationInterval = notificationInterval
         self.clock = clock
+        self.focusStore = focusStore
+        self.uptime = uptime
+        self.bootSessionID = bootSessionID
+        self.locateApp = locateApp
+        self.focus = (try? focusStore?.load()) ?? FocusSchedule()
         self.now = clock()
+        self.gateNow = Date(timeIntervalSinceReferenceDate: uptime())
         let loaded = (try? store.load()) ?? BlockList()
         self.blockList = loaded
         self.friction = Self.machine(for: loaded.settings)
@@ -167,14 +195,15 @@ public final class AppModel: ObservableObject {
     public var canPause: Bool { !blockList.isBlocking }
 
     /// …and the gate lengths also not while a weaken action is mid-countdown, so a running timer
-    /// is never shortened (or silently restarted) underneath the user.
-    public var canChangeSettings: Bool { !blockList.isBlocking && pending == nil }
+    /// is never shortened (or silently restarted) underneath the user. Nor while a focus window is
+    /// active: the gate is what guards ending it early, so it can't be shortened while it's live.
+    public var canChangeSettings: Bool { !isEnforcing && pending == nil }
 
     /// The truthful blocking state for the UI: distinguishes "on and actually enforced" from
     /// "on but not enforced" (helper unapproved / write failed) so the app can never claim it's
     /// blocking when it isn't.
     public var blockingStatus: BlockingStatus {
-        guard blockList.isBlocking else { return .off }
+        guard isEnforcing else { return .off }
         return systemBlockVerified ? .active : .notEnforced
     }
 
@@ -182,8 +211,7 @@ public final class AppModel: ObservableObject {
     /// user approves the helper — deliberately does not touch the friction timer or any pending
     /// weaken action.
     public func retryEnforcement() async {
-        if blockList.isBlocking { await pushToSystem() }
-        else { await removeFromSystem() }
+        await enforceIntent()
     }
 
     /// Re-check that the system still enforces the current intent, and self-heal if it doesn't.
@@ -192,13 +220,16 @@ public final class AppModel: ObservableObject {
     /// keep claiming `.active`. Re-applying is a *strengthen* action, so healing is ungated —
     /// only weakening goes through the friction gate. No-op while blocking is off.
     public func verifyEnforcement() async {
-        guard blockList.isBlocking else {
+        guard isEnforcing else {
             // Off is an intent too: a turn-off whose system removal partly failed (helper busy,
             // XPC drop) must not leave root killing the user's apps behind an "off" padlock.
             // Only the halves still live are touched, and this path is a weaken the user already
             // paid the gate for.
             let hostsLive = await hostsStillLive()
             let appsLive = await appsStillLive()
+            // The reads suspend; intent may have turned on meanwhile (a remote focus window just
+            // applied). This "off" decision is stale then: re-enforce instead of wiping it.
+            guard !isEnforcing else { await enforceIntent(); return }
             if hostsLive || appsLive { await removeFromSystem(hosts: hostsLive, apps: appsLive) }
             return
         }
@@ -223,14 +254,17 @@ public final class AppModel: ObservableObject {
         return live == expected.digest
     }
 
+    /// The category belongs to the block list, so a focus window on its own doesn't enforce it.
+    private var enforcesAdultSites: Bool { blockList.isBlocking && blockList.blocksAdultSites }
+
     /// Everything the hosts file should block right now. With the category on, merging and hashing
     /// ~77,000 hosts runs off the main thread, looping if the list changed in the meantime so a
     /// stale set is never returned.
     private func desiredHosts() async -> DesiredHosts {
         while true {
-            if blockList.blocksAdultSites { await loadAdultListIfNeeded() }
-            let own = blockList.allBlockedHosts()
-            guard blockList.blocksAdultSites, let adult = adultList else {
+            if enforcesAdultSites { await loadAdultListIfNeeded() }
+            let own = effectiveHosts()
+            guard enforcesAdultSites, let adult = adultList else {
                 return DesiredHosts(own: own, adult: nil)
             }
             if let desired, desired.own == own, desired.adult == adult { return desired }
@@ -244,7 +278,7 @@ public final class AppModel: ObservableObject {
     private func appsVerified() async -> Bool {
         guard let appBlocker else { return true }
         guard let live = try? await appBlocker.currentBlockedApps() else { return false }
-        return Set(live) == Set(blockList.blockedBundleIDs())
+        return Set(live) == Set(effectiveBundleIDs())
     }
 
     private func hostsStillLive() async -> Bool {
@@ -341,7 +375,7 @@ public final class AppModel: ObservableObject {
         }
         guard pending == nil else { return }
         pending = .turnOffAdultSites
-        friction.request(now: clock())
+        friction.request(now: gateTime())
     }
 
     /// Download the list if the category is on and the cached copy is missing or a week old. A
@@ -423,7 +457,7 @@ public final class AppModel: ObservableObject {
     public func requestTurnOff() {
         guard blockList.isBlocking, pending == nil else { return }
         pending = .turnOff
-        friction.request(now: clock())
+        friction.request(now: gateTime())
     }
 
     /// Begin removing a domain. Starts the friction cooldown. No-op if another weaken action is
@@ -431,7 +465,7 @@ public final class AppModel: ObservableObject {
     public func requestRemove(_ domain: String) {
         guard blockList.domains.contains(domain), pending == nil else { return }
         pending = .removeDomain(domain)
-        friction.request(now: clock())
+        friction.request(now: gateTime())
     }
 
     /// Begin removing an app. Starts the friction cooldown. No-op if another weaken action is
@@ -441,7 +475,7 @@ public final class AppModel: ObservableObject {
         // the casing the caller passed.
         guard let app = blockList.app(for: bundleID), pending == nil else { return }
         pending = .removeApp(app.bundleID)
-        friction.request(now: clock())
+        friction.request(now: gateTime())
     }
 
     /// True if an app with this bundle identifier (any casing) is on the block list.
@@ -458,8 +492,9 @@ public final class AppModel: ObservableObject {
     /// Advance the clock (called on a display timer by the view, and directly by tests). If the
     /// confirmation window has expired, the pending action is discarded (must be restarted).
     public func tick() {
-        let current = clock()
-        now = current
+        now = clock()
+        let current = gateTime()
+        gateNow = current
         friction.tick(now: current)
         if pending != nil, case .idle = friction.state {
             pending = nil
@@ -474,8 +509,9 @@ public final class AppModel: ObservableObject {
     @discardableResult
     public func confirmPending() async -> Bool {
         now = clock()
+        gateNow = gateTime()
         guard let action = pending else { return false }
-        guard friction.canConfirm(now: now) else { return false }
+        guard friction.canConfirm(now: gateNow) else { return false }
 
         let reason: String
         switch action {
@@ -483,6 +519,7 @@ public final class AppModel: ObservableObject {
         case .removeDomain(let d): reason = "remove \(d) from your block list"
         case .removeApp(let id): reason = "remove \(blockList.appName(for: id) ?? id) from your block list"
         case .turnOffAdultSites: reason = "stop blocking adult sites"
+        case .endFocus: reason = "end a focus window early"
         }
         guard await auth.authenticate(reason: reason) else {
             status = "Authentication cancelled."
@@ -495,8 +532,9 @@ public final class AppModel: ObservableObject {
         guard self.pending == action else { return false }
 
         // Re-evaluate against the current time — the auth prompt may have outlasted the window.
-        let afterAuth = clock()
-        now = afterAuth
+        now = clock()
+        let afterAuth = gateTime()
+        gateNow = afterAuth
         friction.tick(now: afterAuth)
         guard friction.confirm(now: afterAuth) else {
             self.pending = nil
@@ -511,7 +549,8 @@ public final class AppModel: ObservableObject {
         case .turnOff:
             blockList.isBlocking = false
             persist()
-            await removeFromSystem()
+            // A focus window from nell keeps its own targets blocked until it ends.
+            await enforceIntent()
         case .removeDomain(let domain):
             blockList.remove(domain)
             let saveError = persist()
@@ -527,10 +566,112 @@ public final class AppModel: ObservableObject {
             let saveError = persist()
             if blockList.isBlocking { await pushToSystem(apps: false) }
             surface(saveError)
+        case .endFocus(let id):
+            focus.endEarly(id)
+            let saveError = persistFocus()
+            await refreshFocus(force: true)
+            surface(saveError)
         }
         friction.reset()
         self.pending = nil
         return true
+    }
+
+    // MARK: - Focus windows (from nell; strengthen-only, end by themselves)
+
+    /// Windows blocking right now: started and with protected time left. The wall clock plays no part.
+    public var activeFocusWindows: [FocusWindow] {
+        focus.active(uptime: uptime(), bootSessionID: bootSessionID)
+    }
+
+    /// Protected seconds a started window still has to run (nil if it hasn't started). More than the time to its
+    /// planned end when the Mac was off for part of it.
+    public func focusRemaining(_ window: FocusWindow) -> TimeInterval? {
+        FocusSchedule.remaining(window, uptime: uptime(), bootSessionID: bootSessionID)
+    }
+
+    /// Something is enforced: the block list, a focus window, or both.
+    public var isEnforcing: Bool { blockList.isBlocking || !activeFocusWindows.isEmpty }
+
+    /// Accepts a focus window from nell. A strengthen action: instant. Returns true if it is scheduled
+    /// (including when it already was).
+    ///
+    /// The time of acceptance sets both how long until the window starts and how long it protects, so it comes
+    /// from the server (`serverNow`) rather than the Mac's clock, which the user can set: a fast clock would
+    /// shorten the window and a slow one delay it. Without a server time it is the later of the Mac's clock and
+    /// when nell created the command.
+    @discardableResult
+    public func addFocusWindow(_ spec: FocusWindowSpec, serverNow: Date? = nil) async -> Bool {
+        let acceptedAt = serverNow ?? max(clock(), spec.createdAt ?? .distantPast)
+        guard focus.add(spec, now: acceptedAt, uptime: uptime(), bootSessionID: bootSessionID) else {
+            return focus.windows.contains { $0.id == spec.id }
+        }
+        let saveError = persistFocus()
+        await refreshFocus(force: true)
+        surface(saveError)
+        return true
+    }
+
+    /// Starts and ends windows on time: starts due windows, checkpoints running ones (so a reboot resumes them),
+    /// drops windows that are over, and re-enforces when the active set changed. Called by the app's 5-second loop.
+    public func refreshFocus(force: Bool = false) async {
+        if focus.advance(now: clock(), uptime: uptime(), bootSessionID: bootSessionID) { persistFocus() }
+        // A pending "End early" for a window that has ended by itself has nothing left to end: drop it, so it
+        // doesn't hold the gate and block other weaken actions.
+        if case .endFocus(let id) = pending, !focus.windows.contains(where: { $0.id == id }) {
+            friction.reset()
+            pending = nil
+        }
+        let ids = Set(activeFocusWindows.map(\.id))
+        guard force || ids != activeFocusIDs else { return }
+        activeFocusIDs = ids
+        await enforceIntent()
+    }
+
+    /// Begin ending a focus window early. A weaken action: the same wait, confirm window and password.
+    public func requestEndFocus(_ id: String) {
+        guard focus.windows.contains(where: { $0.id == id }), pending == nil else { return }
+        pending = .endFocus(id)
+        friction.request(now: gateTime())
+    }
+
+    /// The hosts to enforce: the list's (when blocking is on) plus every active window's domains (never a sync host).
+    /// The adult-sites category is added on top by `desiredHosts()`.
+    func effectiveHosts() -> [String] {
+        var result = blockList.isBlocking ? blockList.allBlockedHosts() : []
+        var seen = Set(result)
+        for domain in FocusSchedule.domains(in: activeFocusWindows) where RemoteDomainPolicy.isRemoteBlockable(domain) {
+            for host in Domain.expand(domain) where seen.insert(host).inserted { result.append(host) }
+        }
+        return result
+    }
+
+    /// The apps to enforce: the list's (when blocking is on) plus every active window's apps (never a system app).
+    func effectiveBundleIDs() -> [String] {
+        var result = blockList.isBlocking ? blockList.blockedBundleIDs() : []
+        var seen = Set(result.map { $0.lowercased() })
+        for id in FocusSchedule.bundleIDs(in: activeFocusWindows) where AppBlockPolicy.isRemoteBlockable(id) && seen.insert(id.lowercased()).inserted {
+            result.append(id)
+        }
+        return result
+    }
+
+    /// Push the effective set, or clear the system when nothing is enforced.
+    private func enforceIntent() async {
+        if isEnforcing { await pushToSystem() } else { await removeFromSystem() }
+    }
+
+    @discardableResult
+    private func persistFocus() -> String? {
+        guard let focusStore else { return nil }
+        do {
+            try focusStore.save(focus)
+            return nil
+        } catch {
+            let message = "Couldn't save focus windows: \(error.localizedDescription)"
+            status = message
+            return message
+        }
     }
 
     // MARK: - Block statistics
@@ -610,18 +751,19 @@ public final class AppModel: ObservableObject {
     public func reconcileOnLaunch() async {
         friction.reset()
         pending = nil
-        if blockList.isBlocking {
-            await pushToSystem()
-        } else {
-            await removeFromSystem()
-        }
+        if focus.advance(now: clock(), uptime: uptime(), bootSessionID: bootSessionID) { persistFocus() }
+        activeFocusIDs = Set(activeFocusWindows.map(\.id))
+        await enforceIntent()
     }
 
     // MARK: - Display helpers
 
-    public var cooldownRemaining: TimeInterval? { friction.remainingCooldown(now: now) }
-    public var windowRemaining: TimeInterval? { friction.remainingWindow(now: now) }
-    public var canConfirm: Bool { friction.canConfirm(now: now) }
+    public var cooldownRemaining: TimeInterval? { friction.remainingCooldown(now: gateNow) }
+    public var windowRemaining: TimeInterval? { friction.remainingWindow(now: gateNow) }
+    public var canConfirm: Bool { friction.canConfirm(now: gateNow) }
+
+    /// The monotonic clock as a `Date`, for the friction gate. Only differences between two readings matter.
+    private func gateTime() -> Date { Date(timeIntervalSinceReferenceDate: uptime()) }
 
     // MARK: - Internals
 
@@ -657,13 +799,13 @@ public final class AppModel: ObservableObject {
         var failure: String?
         if pushHosts {
             let desired = await desiredHosts()
-            // Blocking may have been turned off while the set was rendered.
-            guard blockList.isBlocking else { return }
+            // Blocking or the last focus window may have ended while the set was rendered.
+            guard isEnforcing else { return }
             do { try await hosts.apply(desired.hosts) }
             catch { failure = error.localizedDescription }
         }
         if pushApps, let appBlocker {
-            do { try await appBlocker.applyBlockedApps(blockList.blockedBundleIDs()) }
+            do { try await appBlocker.applyBlockedApps(effectiveBundleIDs()) }
             catch { failure = failure ?? error.localizedDescription }
         }
         if let failure {

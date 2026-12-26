@@ -20,7 +20,9 @@ public enum FrictionState: Equatable {
 /// `idle` — used when the app quits or the Mac restarts (pending timers never persist).
 ///
 /// The clock is injected (`now:` on every call) so the machine is fully deterministic and
-/// testable. Strengthening actions (turn ON, add a domain) never touch this machine.
+/// testable. `AppModel` feeds it the sleep-inclusive monotonic clock, not the wall clock, so
+/// changing the Mac's clock can't shorten the wait or stretch the window. Strengthening actions
+/// (turn ON, add a domain) never touch this machine.
 public struct FrictionMachine {
 
     public let cooldown: TimeInterval
